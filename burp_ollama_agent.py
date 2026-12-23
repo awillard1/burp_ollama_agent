@@ -144,6 +144,12 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
     validate(arguments, tool_map[name]["parameters"])
     origin = policy.check(name, arguments, auth_profile)
     if origin is not None and auth_profile is not None:
+        if policy.rules.get(auth_profile.probe_tool) != "send":
+            raise ValueError("Authentication probe tool must be classified as send")
+        if auth_profile.probe_tool not in tool_map:
+            raise ValueError("Authentication probe tool is unavailable")
+        validate(auth_profile.probe_args, tool_map[auth_profile.probe_tool]["parameters"])
+        policy.check(auth_profile.probe_tool, auth_profile.probe_args, auth_profile)
         await asyncio.wait_for(auth_profile.verify(session, timeout), timeout + 5)
     content, result = await call_burp(session, name, arguments, timeout)
     auth_warning = auth_profile.assess_active_response(result) if origin is not None and auth_profile else None
