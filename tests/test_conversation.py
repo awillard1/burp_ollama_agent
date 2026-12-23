@@ -1,4 +1,6 @@
 import unittest
+import contextlib
+import io
 from types import SimpleNamespace
 
 from agent_core import ResultStore, normalized_origin
@@ -52,10 +54,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             "name": "send_request", "description": "Send HTTP request",
             "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}}]
         results = ResultStore()
-        await converse(session, ollama, "test", messages, tools, None, 8, 5,
-                       10, 10, None, results,
-                       {normalized_origin("https://allowed.example")})
+        with contextlib.redirect_stdout(io.StringIO()):
+            await converse(session, ollama, "test", messages, tools, None, 8, 1,
+                           10, 10, None, results,
+                           {normalized_origin("https://allowed.example")})
         self.assertIn("send_request", ollama.offered[1])
+        self.assertEqual(ollama.offered[2], [])
         self.assertEqual(len(session.calls), 1)
         self.assertEqual([m["role"] for m in messages].count("tool"), 2)
         self.assertIn("END", results.read(1, 2500))
