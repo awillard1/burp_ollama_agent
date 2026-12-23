@@ -2,7 +2,7 @@ import json
 import unittest
 
 from agent_core import (ResultStore, check_tool_scope, complete_recent_turns,
-                        normalized_origin, rank_tools)
+                        budget_history, normalized_origin, rank_tools)
 
 
 def tool(name, description=""):
@@ -22,6 +22,18 @@ class AgentCoreTests(unittest.TestCase):
         self.assertEqual([m["content"] for m in recent if m["role"] == "user"],
                          ["2", "3", "4"])
         self.assertEqual(sum(m["role"] == "tool" for m in recent), 3)
+
+    def test_budget_compaction_keeps_complete_recent_turn_and_result_refs(self):
+        messages = [{"role": "system", "content": "rules"}]
+        for i in range(4):
+            messages.extend([{"role": "user", "content": "task " + str(i)},
+                             {"role": "assistant", "tool_calls": [{"name": "get_history"}]},
+                             {"role": "tool", "content": json.dumps({"result_id": i + 1,
+                                                                        "text": "x" * 500})}])
+        compact = budget_history(messages, 250)
+        self.assertEqual(compact[-3]["role"], "user")
+        self.assertEqual(compact[-1]["role"], "tool")
+        self.assertIn("Past Burp result IDs", compact[1]["content"])
 
     def test_search_can_pin_tools_needed_after_a_result(self):
         tools = [tool("list_proxy_history"), tool("send_to_repeater"),
