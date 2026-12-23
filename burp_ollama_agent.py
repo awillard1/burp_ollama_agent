@@ -135,7 +135,8 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                                       pinned=pinned)
         pinned = ()
         chat_args = {"model": model, "messages": messages,
-                     "tools": [SEARCH_TOOL, RESULT_TOOL] + selected}
+                     "tools": ([] if calls >= max_calls else
+                               [SEARCH_TOOL, RESULT_TOOL] + selected)}
         if num_ctx is not None:
             chat_args["options"] = {"num_ctx": num_ctx}
         response = await asyncio.wait_for(ollama.chat(**chat_args), timeout=ollama_timeout)
@@ -144,6 +145,9 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
         if message.content:
             print(f"\nAgent: {message.content}")
         if not message.tool_calls:
+            return
+        if not chat_args["tools"]:
+            print("Ollama requested a tool after the tool-call limit; ending this turn.")
             return
         for call in message.tool_calls:
             name = call.function.name
@@ -181,8 +185,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                 print(content, flush=True)
             messages.append({"role": "tool", "tool_name": name, "content": content})
         if calls >= max_calls:
-            print("\nTool-call limit reached. Continue with a new prompt if needed.")
-            return
+            print("\nTool-call limit reached; asking Ollama for a final summary.")
 
 
 async def main():
