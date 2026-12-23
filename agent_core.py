@@ -34,6 +34,24 @@ RESULT_TOOL = {
     },
 }
 
+FINDING_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "record_finding",
+        "description": "Record a hypothesis or supported finding with Burp result IDs. Supported findings require a control result. Operator review is still required.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "finding_class": {"type": "string"},
+                "status": {"type": "string", "enum": ["hypothesis", "supported"]},
+                "evidence_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+                "control_ids": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["finding_class", "status", "evidence_ids"],
+        },
+    },
+}
+
 
 def _words(value):
     return set(re.findall(r"[a-z0-9]+", value.lower()))
@@ -88,6 +106,48 @@ class ResultStore:
             "text": value[offset:offset + limit],
             "next_offset": offset + limit if offset + limit < len(value) else None,
         }, ensure_ascii=False)
+
+    def contains(self, result_id):
+        return result_id in self._results
+
+    def digest(self, result_id):
+        import hashlib
+        if result_id not in self._results:
+            raise ValueError("Result not found or expired")
+        return hashlib.sha256(self._results[result_id].encode()).hexdigest()
+
+
+def budget_history(messages, token_budget=6000):
+    """Conservatively estimate tokens and retain complete recent user turns."""
+    if not messages:
+        return []
+    starts = [i for i, msg in enumerate(messages) if msg.get("role") == "user"]
+    if not starts:
+        return messages
+    chosen = []
+    used = len(json.dumps(messages[0], ensure_ascii=False)) // 3
+    for index in reversed(range(len(starts))):
+        end = starts[index + 1] if index + 1 < len(starts) else len(messages)
+        turn = messages[starts[index]:end]
+        cost = len(json.dumps(turn, ensure_ascii=False)) // 3 + 1
+        if used + cost > token_budget and chosen:
+            break
+        chosen.insert(0, turn)
+        used += cost
+    retained = [item for turn in chosen for item in turn]
+    if len(retained) == len(messages) - 1:
+        return messages
+    omitted = messages[1:len(messages) - len(retained)]
+    refs = []
+    for message in omitted:
+        if message.get("role") == "tool":
+            refs.extend(re.findall(r'"result_id"\s*:\s*(\d+)',
+                                   str(message.get("content", ""))))
+        elif message.get("role") == "system" and "Burp result IDs:" in message.get("content", ""):
+            refs.extend(re.findall(r"\d+", message["content"]))
+    note = {"role": "system", "content": "Earlier turns were compacted. "
+            + ("Past Burp result IDs: " + ", ".join(refs[-20:]) if refs else "No past result IDs.")}
+    return [messages[0], note] + retained
 
 
 def normalized_origin(value):
