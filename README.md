@@ -1,0 +1,70 @@
+# Burp Suite Agents + Ollama
+
+This local command-line agent connects an Ollama model to **Burp Suite's built-in Agents MCP server**. It discovers Burp tools, lets the model call them, and accepts natural-language prompts for Burp tasks. Burp Suite and Ollama must run on the same computer as this script unless you supply reachable URLs.
+
+## Setup
+
+1. Install [Ollama](https://ollama.com/) and pull a model that supports tool calling: `ollama pull MODEL_TAG`.
+2. In Burp Suite, open **Agents → Connect MCP agent → Other clients**. Copy the server URL and token. The screenshot's URL is `http://127.0.0.1:9877/mcp`; check your Burp window in case it changes. Keep the token private.
+3. Install Python 3.10 or later. In this folder, create an environment and install dependencies:
+
+   **Windows PowerShell**
+
+   ```powershell
+   py -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   .\.venv\Scripts\python.exe burp_ollama_agent.py --model MODEL_TAG
+   ```
+
+   **macOS / Linux**
+
+   ```sh
+   python3 -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   .venv/bin/python burp_ollama_agent.py --model MODEL_TAG
+   ```
+
+4. Paste the Burp token at the hidden prompt. Then type a task, for example: `List the available Burp tools and tell me what you can do.` For authorized testing, name the target and ask for the request you want crafted or sent.
+
+Before a task that sends traffic, enter `/scope https://target.example` for each
+approved origin. `/scope` lists them; `/scope clear` removes them. The client
+checks explicit URL arguments and raw HTTP Host headers for tools that may send
+traffic. Keep Burp project scope configured as the authoritative boundary. Tool
+schemas vary, and some tools can act on stored request IDs without exposing a URL;
+this client denies such calls unless they are read-oriented tools.
+
+Omit `--model` to choose from installed Ollama models at startup. Use `--burp-url` or `--ollama-url` if either endpoint differs. Type `/tools` to list tool names, `/schema NAME` to inspect one tool's arguments, `/call NAME {}` to call a no-argument tool directly, or `/quit` to exit. For tools with arguments, use `/call NAME {"argument":"value"}` following the displayed schema. Direct `/call` bypasses Ollama, which helps distinguish a slow or incompatible model from a Burp MCP issue. The script prints `Waiting for Ollama...` before model generation and `Calling Burp tool...` before MCP calls. The default timeouts are 180 seconds for each model response and 60 seconds for each Burp tool; change them with `--ollama-timeout` and `--burp-timeout`. The default limit is 20 Burp tool calls per prompt; change it with `--max-tool-calls`.
+
+Set Ollama's context window for this agent with `--num-ctx`, for example `--num-ctx 8192`. The script passes it as Ollama's `options.num_ctx` on every model call. Larger values use more memory and can slow responses. If omitted, Ollama uses the model or server default.
+
+Burp can expose enough tool schemas to exceed a model's context window. The agent
+sends at most eight compact Burp tool definitions per model call, reselects them
+after each result, and offers a local `search_burp_tools` helper when it needs a
+different tool. Use `/use proxy` or `/use scope` to restrict Burp tools by name;
+`/use` resets that filter. Recent conversations retain complete tool exchanges.
+Full tool results stay in process memory; the model sees the first 2,500
+characters and can use `inspect_burp_result` to read more. Results are not saved
+to disk and the oldest expire after twenty results. Use `/schema NAME` to inspect
+an exact schema or `/call NAME {}` to call it directly. Increase
+`--max-model-tools` only if your Ollama context can accommodate more schemas.
+
+The Burp token is entered at runtime and is never written to a project file. If you shared a screenshot containing a live token, rotate it in Burp before using this script.
+
+Use the virtual environment's Python shown above for both installation and running the agent. This Burp server requires MCP protocol `2026-07-28`, supplied by the pinned `mcp==2.4.1`. The agent uses the newer `server/discover` exchange required by this protocol. Semgrep 1.172.0 requires MCP 1.23.3, so keep the agent in a separate virtual environment if you also use Semgrep.
+
+Run the local core tests with `.venv/bin/python -m unittest discover -s tests -q`
+(or `.\\.venv\\Scripts\\python.exe -m unittest discover -s tests -q` on Windows).
+These tests do not contact Burp or Ollama; validate the connection
+and tool behavior in your own local Burp setup before using the agent on a target.
+
+## Connection refused on Windows
+
+If you see `All connection attempts failed` or `Cannot reach Burp MCP server`, the script could not connect to Burp's local port. Keep Burp Suite open and verify the **server address** in **Agents → Connect MCP agent → Other clients**. In PowerShell, test the port shown there (9877 in the earlier screenshot):
+
+```powershell
+Test-NetConnection 127.0.0.1 -Port 9877
+```
+
+`TcpTestSucceeded: False` means nothing is listening on that address and port. Confirm the agent is enabled in Burp and use the current address with `--burp-url` if it changed. Run the script on the same Windows computer as Burp; `127.0.0.1` always means the computer running the script. A bad token would produce an authentication error **after** a connection succeeds.
+
+If the server responds with **HTTP 400**, the port is reachable but Burp rejected the MCP request. Use the latest script to display Burp's response text. Recheck the full URL (including `/mcp`) and copy a fresh token from Burp. Do not post the token when sharing diagnostic output.
