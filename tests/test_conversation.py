@@ -1,10 +1,12 @@
 import unittest
 import contextlib
 import io
+import tempfile
 from types import SimpleNamespace
 
 from agent_core import ResultStore, normalized_origin
 from burp_ollama_agent import converse
+from workflow import AuditJournal, ToolPolicy
 
 
 class Message:
@@ -54,15 +56,47 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             "name": "send_request", "description": "Send HTTP request",
             "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}}]
         results = ResultStore()
+        policy = ToolPolicy()
+        policy.set_rule("send_request", "send")
+        policy.allowed_origins.add(normalized_origin("https://allowed.example"))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = AuditJournal(temp.name + "/audit.jsonl")
         with contextlib.redirect_stdout(io.StringIO()):
             await converse(session, ollama, "test", messages, tools, None, 8, 1,
-                           10, 10, None, results,
-                           {normalized_origin("https://allowed.example")})
+                           10, 10, None, results, policy, None, journal)
         self.assertIn("send_request", ollama.offered[1])
         self.assertEqual(ollama.offered[2], [])
         self.assertEqual(len(session.calls), 1)
         self.assertEqual([m["role"] for m in messages].count("tool"), 2)
         self.assertIn("END", results.read(1, 2500))
+
+    async def test_supported_finding_requires_control_and_records_digests(self):
+        class FindingOllama:
+            def __init__(self):
+                self.responses = [
+                    Message(calls=[("record_finding", {
+                        "finding_class": "sql_injection", "status": "supported",
+                        "evidence_ids": [1], "control_ids": [2]})]),
+                    Message("Finding recorded with evidence 1 and control 2."),
+                ]
+
+            async def chat(self, **kwargs):
+                return SimpleNamespace(message=self.responses.pop(0))
+
+        results = ResultStore()
+        results.add("probe response")
+        results.add("control response")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = AuditJournal(temp.name + "/audit.jsonl")
+        messages = [{"role": "system", "content": "rules"},
+                    {"role": "user", "content": "record finding"}]
+        with contextlib.redirect_stdout(io.StringIO()):
+            await converse(Session(), FindingOllama(), "test", messages, [],
+                           None, 8, 3, 10, 10, None, results,
+                           ToolPolicy(), None, journal)
+        self.assertEqual(journal.summary()["findings"], 1)
 
 
 if __name__ == "__main__":
