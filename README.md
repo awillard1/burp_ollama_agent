@@ -26,13 +26,18 @@ This local command-line agent connects an Ollama model to **Burp Suite's built-i
 
 4. Paste the Burp token at the hidden prompt. Then type a task, for example: `List the available Burp tools and tell me what you can do.` For authorized testing, name the target and ask for the request you want crafted or sent.
 
-Before a task that sends traffic, enter `/scope https://target.example` for each
-approved origin. `/scope` lists them; `/scope clear` removes them. The client
-requires explicit tool classification with `/tool-policy read|send NAME` unless
-Burp marks a tool read-only. Sending tools require a verifiable URL and a
-matching raw HTTP Host. Tools that send traffic using only stored IDs are
-blocked because their destination is opaque. Keep Burp project scope configured
-as the authoritative boundary. For captured authenticated requests, follow
+Configure the approved target in **Burp Suite project scope**. The agent reads
+Burp's per-URL scope decision before each send and rejects excluded paths. `/scope`
+shows the mapped Burp scope tool. If Burp does not expose a recognizable
+`is_in_scope` tool, classify its read-only scope membership tool with
+`/tool-policy read NAME` and map it with
+`/scope-map NAME URL_ARGUMENT BOOLEAN_RESULT_PATH`. If Burp MCP exposes no
+such tool, active requests are blocked; the agent cannot safely infer scope
+from history or a local origin list. The client also requires explicit tool
+classification with `/tool-policy read|send NAME` unless Burp marks a tool
+read-only. Sending tools require a verifiable URL and a matching raw HTTP Host.
+Tools that send traffic using only stored IDs are blocked because their
+destination is opaque. For captured authenticated requests, follow
 [the session workflow](AUTHENTICATION.md); the client verifies a live probe
 before each authenticated send.
 
