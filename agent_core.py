@@ -121,11 +121,29 @@ def budget_history(messages, token_budget=6000):
     """Conservatively estimate tokens and retain complete recent user turns."""
     if not messages:
         return []
+    # Some Ollama chat templates allow a system message only at index zero.
+    # Older compaction inserted a second system message before retained turns.
+    legacy_notes = [msg.get("content", "") for msg in messages[1:]
+                    if msg.get("role") == "system"]
+    messages = [messages[0]] + [msg for msg in messages[1:]
+                                 if msg.get("role") != "system"]
+    first = dict(messages[0])
+    content = str(first.get("content") or "")
+    base, marker, previous_note = content.partition("\nEarlier turns were compacted. ")
+    if marker:
+        first["content"] = base
+    previous_refs = re.findall(r"\d+", previous_note + " ".join(legacy_notes))
+    if legacy_notes:
+        recovered = dict(first)
+        recovered["content"] = str(first.get("content") or "") + "\nEarlier turns were compacted. " + (
+            "Past Burp result IDs: " + ", ".join(previous_refs[-20:])
+            if previous_refs else "No past result IDs.")
+        messages[0] = recovered
     starts = [i for i, msg in enumerate(messages) if msg.get("role") == "user"]
     if not starts:
         return messages
     chosen = []
-    used = len(json.dumps(messages[0], ensure_ascii=False)) // 3
+    used = len(json.dumps(first, ensure_ascii=False)) // 3
     for index in reversed(range(len(starts))):
         end = starts[index + 1] if index + 1 < len(starts) else len(messages)
         turn = messages[starts[index]:end]
@@ -145,9 +163,10 @@ def budget_history(messages, token_budget=6000):
                                    str(message.get("content", ""))))
         elif message.get("role") == "system" and "Burp result IDs:" in message.get("content", ""):
             refs.extend(re.findall(r"\d+", message["content"]))
-    note = {"role": "system", "content": "Earlier turns were compacted. "
-            + ("Past Burp result IDs: " + ", ".join(refs[-20:]) if refs else "No past result IDs.")}
-    return [messages[0], note] + retained
+    refs = previous_refs + refs
+    first["content"] = str(first.get("content") or "") + "\nEarlier turns were compacted. " + (
+        "Past Burp result IDs: " + ", ".join(refs[-20:]) if refs else "No past result IDs.")
+    return [first] + retained
 
 
 def normalized_origin(value):
