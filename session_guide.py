@@ -30,7 +30,7 @@ async def guide_session(adapter, session, history_id, policy, timeout,
                         ask=input, show=print):
     """Observe signed-in and signed-out responses, then bind the chosen identity."""
     record = await adapter.history(session, history_id, timeout,
-                                   policy.allowed_origins)
+                                   policy)
     if urlsplit(record.url).query:
         raise AuthError("Identity probe URL must not carry query parameters")
     if policy.rules.get(adapter.config["send_tool"]) != "send":
@@ -71,6 +71,6 @@ async def guide_session(adapter, session, history_id, policy, timeout,
         "signed_out_status": signed_out["status"] if signed_out["status"] != signed_in["status"] else None,
     }
     profile = AuthProfile(config)
-    await profile.verify(session, timeout)
+    await profile.verify(session, timeout, policy)
     show("Session bound in memory; no credential file was written.")
     return profile, record, signed_out
