@@ -37,7 +37,7 @@ async def guide_session(adapter, session, history_id, policy, timeout,
         raise ValueError("Classify the adapter send tool as send first")
     signed_out_raw = without_credentials(record.raw_request)
     signed_out_result = await adapter.send(session, record.url, signed_out_raw,
-                                           timeout, policy)
+                                           timeout, policy, session_handling=False)
     signed_in_result = await adapter.send(session, record.url, record.raw_request,
                                           timeout, policy, auth_discovery=True)
     signed_out = adapter.response(signed_out_result)
