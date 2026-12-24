@@ -104,6 +104,15 @@ If Ollama reports `System message must be at the beginning`, update to the
 latest agent. Older conversation compaction inserted a second system message;
 the agent now keeps a single system message at the start of every model call.
 
+## Burp browser tool errors
+
+An open browser window does not establish that a Burp MCP browser tool has a
+usable session. If a browser tool fails, the agent shows Burp's exact error and
+stops instead of guessing a Burp menu path. Use `/tools` and `/schema TOOL_NAME`
+to inspect the tool your Burp version actually exposes. Share that schema and
+the redacted error text when diagnosing a version-specific browser issue; do
+not share the MCP token or session cookies.
+
 ## Connection refused on Windows
 
 
