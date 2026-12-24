@@ -27,17 +27,21 @@ This local command-line agent connects an Ollama model to **Burp Suite's built-i
 4. Paste the Burp token at the hidden prompt. Then type a task, for example: `List the available Burp tools and tell me what you can do.` For authorized testing, name the target and ask for the request you want crafted or sent.
 
 Configure the approved target in **Burp Suite project scope**. The agent reads
-Burp's per-URL scope decision before each send and rejects excluded paths.
+Burp's per-URL scope decision when an MCP checker is available. With Burp's
+`scope` add/remove tool, Burp enforces project scope on target tools;
+the agent validates explicit URLs and lets Burp reject excluded paths.
 Scope is configured once in Burp, not separately for each tool. At startup,
-the agent detects a scope membership tool and classifies tools with a clear,
+the agent detects the scope mechanism and classifies tools with a clear,
 required URL as sending; Burp's read-only annotations identify read tools.
-Type `/setup` to see what is ready and `/scope` to see the scope source.
+Type `/setup` to see what is ready and `/scope` to see the scope source
+(`Burp server enforcement` for the add/remove tool).
 If Burp's scope tool has an unusual name or response shape, map it once with
 `/scope-map NAME URL_ARGUMENT BOOLEAN_RESULT_PATH`; use `/tool-policy read NAME`
-first if the tool is not classified read-only. If Burp MCP exposes no scope
-membership tool, active requests are blocked: history and a local origin list
-cannot prove Burp's path exclusions. Tools with opaque destinations or
-ambiguous schemas remain unclassified and can be reviewed with `/tool-policy`.
+first if the tool is not classified read-only. If Burp MCP exposes neither a
+scope membership tool nor server-enforced scope, active requests are blocked:
+history and a local origin list cannot prove Burp's path exclusions. Tools
+with opaque destinations or ambiguous schemas remain unclassified and can be
+reviewed with `/tool-policy`.
 Sending tools require a verifiable URL and a matching raw HTTP Host.
 Tools that send traffic using only stored IDs are blocked because their
 destination is opaque. For captured authenticated requests, follow
@@ -106,12 +110,20 @@ the agent now keeps a single system message at the start of every model call.
 
 ## Burp browser tool errors
 
-An open browser window does not establish that a Burp MCP browser tool has a
-usable session. If a browser tool fails, the agent shows Burp's exact error and
-stops instead of guessing a Burp menu path. Use `/tools` and `/schema TOOL_NAME`
-to inspect the tool your Burp version actually exposes. Share that schema and
-the redacted error text when diagnosing a version-specific browser issue; do
-not share the MCP token or session cookies.
+For Burp's `browser` tool, an ordinary open browser window does not create the
+agent tab owned by this MCP session. Start it at an authorized URL already in
+Burp project scope:
+
+```text
+/call browser {"action":"start","url":"https://YOUR_IN_SCOPE_TARGET/"}
+/call browser_dom_invader_read {"command":"tasks.list"}
+```
+
+Use the returned DOM Invader tasks and `tabs.status` to guide the test. Its
+first call starts instrumentation; navigate or reload the tab afterward so
+the loaded page is instrumented. Use `/browser-tools` and `/schema browser`
+to check the tools and arguments advertised by your Burp version. If a call
+fails, the agent prints Burp's exact error without guessing a menu path.
 
 ## Connection refused on Windows
 
