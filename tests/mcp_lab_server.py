@@ -16,6 +16,7 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
 def get_history() -> dict:
     origin = f"http://127.0.0.1:{PORT}"
     host = f"127.0.0.1:{PORT}"
+    update_body = json.dumps({"item": "zero"})
     return {"requests": [
         {"id": "history-1", "url": origin + "/lab/me",
          "raw_request": f"GET /lab/me HTTP/1.1\r\nHost: {host}\r\nCookie: sid=lab-session\r\n\r\n"},
@@ -27,6 +28,12 @@ def get_history() -> dict:
          "raw_request": f"GET /lab/step1?seed=one HTTP/1.1\r\nHost: {host}\r\nCookie: sid=lab-session\r\n\r\n"},
         {"id": "history-5", "url": origin + "/lab/step2?item=zero",
          "raw_request": f"GET /lab/step2?item=zero HTTP/1.1\r\nHost: {host}\r\nCookie: sid=lab-session\r\n\r\n"},
+        {"id": "history-6", "url": origin + "/lab/resource/old-id?item=zero",
+         "raw_request": f"GET /lab/resource/old-id?item=zero HTTP/1.1\r\nHost: {host}\r\nCookie: sid=lab-session\r\nX-Trace: zero\r\n\r\n"},
+        {"id": "history-7", "url": origin + "/lab/update/old-id",
+         "raw_request": f"POST /lab/update/old-id HTTP/1.1\r\nHost: {host}\r\nCookie: sid=lab-session\r\nContent-Type: application/json\r\nContent-Length: {len(update_body)}\r\n\r\n{update_body}"},
+        {"id": "history-8", "url": origin + "/lab/private",
+         "raw_request": f"GET /lab/private HTTP/1.1\r\nHost: {host}\r\nCookie: sid=lab-session\r\n\r\n"},
     ]}
 
 
@@ -52,11 +59,29 @@ def send_request(url: str, raw_request: str) -> dict:
     if parsed.path == "/lab/me":
         body = "user: " + user
     elif parsed.path == "/lab/echo":
-        body = "echo: " + parse_qs(parsed.query).get("input", [""])[0]
+        entered = parse_qs(parsed.query).get("input", [""])[0]
+        body = "echo: " + entered
+        if entered == "activate":
+            body += "\nsecurity-signal: access granted"
+        if entered == "deny":
+            return {"response": {"status": 403, "body": body},
+                    "effective_request": raw_request}
     elif parsed.path == "/lab/step1":
         body = json.dumps({"next": "two"})
     elif parsed.path == "/lab/step2":
         body = json.dumps({"item": parse_qs(parsed.query).get("item", [""])[0]})
+    elif parsed.path == "/lab/private":
+        body = "protected: owner-secret-resource"
+    elif parsed.path.startswith("/lab/resource/"):
+        trace = next((line.split(":", 1)[1].strip() for line in raw_request.splitlines()
+                      if line.lower().startswith("x-trace:")), "")
+        body = json.dumps({"id": parsed.path.rsplit("/", 1)[-1],
+                           "item": parse_qs(parsed.query).get("item", [""])[0],
+                           "trace": trace})
+    elif parsed.path.startswith("/lab/update/"):
+        raw_body = raw_request.partition("\r\n\r\n")[2]
+        body = json.dumps({"id": parsed.path.rsplit("/", 1)[-1],
+                           "item": json.loads(raw_body)["item"]})
     else:
         body = "ok"
     return {"response": {"status": 200, "body": body},
