@@ -1,10 +1,10 @@
 # Discovery workflow
 
 These commands build an inventory of testable HTTP surfaces and run bounded,
-reviewable checks through the configured Burp MCP adapter. Use `/scope ORIGIN`,
+reviewable checks through the configured Burp MCP adapter. Configure Burp Suite
+project scope, map its scope membership tool if needed (see the README),
 classify the adapter send tool as `send`, and load the adapter before sending.
-The agent only sends to allowed origins. Burp's own project scope remains the
-authoritative boundary.
+The agent checks each URL against Burp scope, including path exclusions.
 
 ## Coverage
 
@@ -18,8 +18,8 @@ ID, import a source file instead or configure a listing tool.
 top-level JSON request body property names from an OpenAPI JSON file.
 `/coverage-js FILE ORIGIN` imports route strings from a JavaScript file as
 possible GET surfaces. This JavaScript extraction is a heuristic; review methods
-and false matches manually. Both file commands require an in-scope origin and
-limit input to 1 MiB. `/coverage` lists recent untested surfaces; `/metrics`
+and false matches manually. Both file commands check imported paths against
+Burp scope and limit input to 1 MiB. `/coverage` lists recent untested surfaces; `/metrics`
 shows the same report with check counts and review quality metrics.
 
 ## Role comparisons
