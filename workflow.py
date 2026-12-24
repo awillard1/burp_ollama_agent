@@ -174,8 +174,10 @@ class AuthProfile:
         if request_credentials(raw) != self.credential_digest:
             raise AuthError("Outbound credentials differ from the selected session")
 
-    async def verify(self, session, timeout):
+    async def verify(self, session, timeout, policy=None):
         """Probe the live session immediately before an active tool call."""
+        if policy is not None:
+            await policy.assert_url(session, self.probe_args[self.url_field], timeout)
         result = await session.call_tool(self.probe_tool, arguments=self.probe_args,
                                          read_timeout_seconds=timeout)
         if getattr(result, "is_error", False):
@@ -234,7 +236,40 @@ class ToolPolicy:
     def __init__(self):
         self.rules = {}
         self.allowed_origins = set()
+        self.burp_scope = None
+        self.require_burp_scope = False
         self.url_fields = set(URL_FIELDS)
+
+    async def assert_url(self, session, url, timeout):
+        normalized_origin(url)
+        if self.require_burp_scope:
+            if self.burp_scope is None:
+                raise ScopeError("Burp MCP has no mapped scope membership tool; use /scope-map")
+            await self.burp_scope.check(session, url, timeout)
+        elif normalized_origin(url) not in self.allowed_origins:
+            raise ScopeError("URL is outside allowed origins")
+
+    async def authorize(self, session, timeout, name, arguments,
+                        auth_profile=None, auth_discovery=False):
+        urls = self._urls(arguments)
+        for url in urls:
+            await self.assert_url(session, url, timeout)
+        return self.check(name, arguments, auth_profile, auth_discovery,
+                          scope_verified=self.require_burp_scope)
+
+    def _urls(self, arguments):
+        urls = []
+        def walk(value, key=""):
+            if isinstance(value, dict):
+                for child_key, child in value.items():
+                    walk(child, child_key.lower())
+            elif isinstance(value, list):
+                for child in value:
+                    walk(child, key)
+            elif isinstance(value, str) and (key in self.url_fields or key.endswith("_url")):
+                urls.append(value)
+        walk(arguments)
+        return urls
 
     def register_url_field(self, field):
         self.url_fields.add(field.lower())
@@ -250,33 +285,24 @@ class ToolPolicy:
             if getattr(annotations, "read_only_hint", False) is True:
                 self.rules[tool.name] = "read"
 
-    def check(self, name, arguments, auth_profile=None, auth_discovery=False):
+    def check(self, name, arguments, auth_profile=None, auth_discovery=False,
+              scope_verified=False):
         kind = self.rules.get(name)
         if kind is None:
             raise PolicyError("Tool is unclassified; set /tool-policy before calling it")
-        urls = []
-
-        def walk(value, key=""):
-            if isinstance(value, dict):
-                for child_key, child in value.items():
-                    walk(child, child_key.lower())
-            elif isinstance(value, list):
-                for child in value:
-                    walk(child, key)
-            elif isinstance(value, str) and (key in self.url_fields or key.endswith("_url")):
-                urls.append(value)
-
-        walk(arguments)
+        if self.require_burp_scope and not scope_verified:
+            raise ScopeError("Use live Burp scope authorization before calling a tool")
+        urls = self._urls(arguments)
         if kind == "read":
             if any(key in arguments for key in ("raw_request", "request")):
                 raise PolicyError("Read-classified tool cannot accept a raw request")
-            if urls and not {normalized_origin(url) for url in urls} <= self.allowed_origins:
+            if not scope_verified and urls and not {normalized_origin(url) for url in urls} <= self.allowed_origins:
                 raise ScopeError("Read tool URL is outside allowed origins")
             return None
         if not urls:
             raise ScopeError("Sending tool has no explicit URL; destination cannot be verified")
         origins = {normalized_origin(url) for url in urls}
-        if not origins <= self.allowed_origins:
+        if not scope_verified and not origins <= self.allowed_origins:
             raise ScopeError("Tool target is outside allowed origins")
         raw = arguments.get("raw_request") or arguments.get("request")
         if isinstance(raw, str):
