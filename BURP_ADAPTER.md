@@ -1,11 +1,16 @@
 # Burp tool adapter
 
 Burp's built-in MCP tools can change names and schemas between versions. The
-client discovers the installed schemas and loads a mapping for the two
-operations it needs: resolve a history ID, and send an explicit raw request.
+client discovers the installed schemas and attempts an in-memory mapping for
+the two operations it needs: resolve a history ID, and send an explicit raw
+request. Type `/setup` to retry and see what is missing. Discovery reads one
+read-only history listing when its schema is unambiguous; it sends no target
+request and does not save the listing. Response paths are resolved from the
+first send result. The mapping is intentionally skipped when several tools or
+fields match.
 It refuses to infer the target of a tool that accepts only a stored ID.
 
-In the agent CLI, run `/adapter-snapshot burp-tools.json` to export tool names,
+If automatic mapping is skipped, run `/adapter-snapshot burp-tools.json` to export tool names,
 descriptions, and input schemas. This snapshot contains no history requests or
 credentials. Inspect `/schema TOOL_NAME` for candidate tools. Create a mapping
 using [the loopback example](examples/loopback-adapter.json) as a shape guide,
