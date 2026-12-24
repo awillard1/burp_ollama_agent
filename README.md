@@ -50,6 +50,9 @@ For route coverage, role comparisons, paired control/probe checks, callback
 correlation, multi-request workflows, and review metrics, follow the
 [discovery workflow](DISCOVERY.md). These operator commands use the same scope
 and live authentication checks as bound history replay.
+Explicit `/access-check FILE` and `/finding-check FILE` assertions provide
+stronger candidate evidence; generic response differences remain observations.
+The local `dashboard.py` serves a private review dashboard on loopback.
 
 Omit `--model` to choose from installed Ollama models at startup. Use `--burp-url` or `--ollama-url` if either endpoint differs. Type `/tools` to list tool names, `/schema NAME` to inspect one tool's arguments, `/call NAME {}` to call a no-argument tool directly, or `/quit` to exit. For tools with arguments, use `/call NAME {"argument":"value"}` following the displayed schema. Direct `/call` bypasses Ollama, which helps distinguish a slow or incompatible model from a Burp MCP issue. The script prints `Waiting for Ollama...` before model generation and `Calling Burp tool...` before MCP calls. The default timeouts are 180 seconds for each model response and 60 seconds for each Burp tool; change them with `--ollama-timeout` and `--burp-timeout`. The default limit is 20 Burp tool calls per prompt; change it with `--max-tool-calls`.
 
