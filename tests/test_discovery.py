@@ -69,6 +69,30 @@ class CoverageAndCallbackTests(unittest.TestCase):
 
 
 class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scope_tool_discovery_without_annotation(self):
+        from types import SimpleNamespace
+
+        schema = {"type": "object", "properties": {"request_url": {"type": "string"}},
+                  "required": ["request_url"]}
+        tool = SimpleNamespace(name="burp_isInScope", input_schema=schema,
+                               annotations=SimpleNamespace(read_only_hint=None))
+        checker = BurpScope.discover([tool], {"burp_isInScope": {"parameters": schema}})
+        self.assertIsNotNone(checker)
+        self.assertEqual(checker.url_argument, "request_url")
+
+    async def test_auto_scope_result_accepts_nested_boolean_only(self):
+        from types import SimpleNamespace
+
+        class Session:
+            async def call_tool(self, *_args, **_kwargs):
+                return SimpleNamespace(is_error=False,
+                    structured_content={"result": {"isInScope": True}})
+
+        checker = BurpScope("is_in_scope", "url", "auto", {
+            "is_in_scope": {"parameters": {"type": "object", "properties": {
+                "url": {"type": "string"}}, "required": ["url"]}}})
+        self.assertTrue(await checker.check(Session(), "http://127.0.0.1/lab/me", 5))
+
     async def test_scope_result_must_be_boolean(self):
         from types import SimpleNamespace
 
@@ -111,7 +135,8 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                         "examples/loopback-adapter.json").read_text()), tool_map)
                     policy = ToolPolicy()
                     policy.classify_annotated(listed.tools)
-                    policy.set_rule("send_request", "send")
+                    policy.classify_url_tools(listed.tools)
+                    self.assertEqual(policy.rules["send_request"], "send")
                     policy.require_burp_scope = True
                     policy.burp_scope = BurpScope.discover(listed.tools, tool_map)
                     self.assertIsNotNone(policy.burp_scope)
