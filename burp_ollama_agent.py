@@ -14,10 +14,29 @@ from urllib.parse import urlsplit
 
 from jsonschema import ValidationError, validate
 
+from burp_adapter import BurpAdapter, configure_adapter, replay_bound
+from evidence import EvidenceStore
+from session_guide import guide_session
+
 from agent_core import (FINDING_TOOL, RESULT_TOOL, SEARCH_TOOL, ResultStore,
                         budget_history, normalized_origin, rank_tools)
 from workflow import (AuditJournal, AuthError, PolicyError, ScopeError, ToolPolicy,
                       load_auth_profile, load_private_json, redact, redact_data)
+
+
+INSPECT_HISTORY_TOOL = {
+    "type": "function", "function": {
+        "name": "inspect_burp_history",
+        "description": "Resolve one Burp history ID and inspect its redacted request metadata.",
+        "parameters": {"type": "object", "properties": {
+            "history_id": {"type": "string"}}, "required": ["history_id"]}}}
+
+REPLAY_HISTORY_TOOL = {
+    "type": "function", "function": {
+        "name": "replay_bound_history",
+        "description": "Replay the operator-selected GET or HEAD history request using its verified session, then save evidence.",
+        "parameters": {"type": "object", "properties": {
+            "history_id": {"type": "string"}}, "required": ["history_id"]}}}
 
 try:
     mcp_version = version("mcp")
@@ -166,7 +185,8 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
 
 async def converse(session, ollama, model, messages, all_tools, pattern, max_model_tools,
                    max_calls, ollama_timeout, burp_timeout, num_ctx, results,
-                   policy, auth_profile, journal):
+                   policy, auth_profile, journal, adapter=None, selected_history=None,
+                   control=None, evidence_store=None):
     calls = 0
     pinned = ()
     rounds = 0
@@ -185,7 +205,9 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
         pinned = ()
         chat_args = {"model": model, "messages": messages,
                      "tools": ([] if calls >= max_calls else
-                               [SEARCH_TOOL, RESULT_TOOL, FINDING_TOOL] + selected)}
+                               [SEARCH_TOOL, RESULT_TOOL, FINDING_TOOL]
+                               + ([INSPECT_HISTORY_TOOL, REPLAY_HISTORY_TOOL] if adapter else [])
+                               + selected)}
         if num_ctx is not None:
             chat_args["options"] = {"num_ctx": num_ctx}
         response = await asyncio.wait_for(ollama.chat(**chat_args), timeout=ollama_timeout)
@@ -233,7 +255,41 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                                    control_ids=controls,
                                    evidence_digests=[results.digest(item) for item in evidence],
                                    control_digests=[results.digest(item) for item in controls])
-                    content = "Finding recorded for operator review; status is not confirmation."
+                    path = evidence_store.save_finding(
+                        finding_class, args["status"], evidence, controls, results
+                    ) if evidence_store else None
+                    content = ("Finding recorded for operator review; status is not confirmation."
+                               + (" Evidence file: " + str(path) if path else ""))
+                elif name == "inspect_burp_history" and adapter is not None:
+                    validate(args, INSPECT_HISTORY_TOOL["function"]["parameters"])
+                    record = await adapter.history(session, args["history_id"],
+                                                   burp_timeout, policy.allowed_origins)
+                    content = json.dumps(adapter.redacted_record(record), ensure_ascii=False)
+                elif name == "replay_bound_history" and adapter is not None:
+                    validate(args, REPLAY_HISTORY_TOOL["function"]["parameters"])
+                    if not selected_history or not auth_profile or not evidence_store:
+                        raise AuthError("Select and verify a session with /session-guide first")
+                    if args["history_id"] != selected_history.history_id:
+                        raise AuthError("History ID differs from operator-selected session")
+                    method = selected_history.raw_request.split(None, 1)[0].upper()
+                    if method not in ("GET", "HEAD"):
+                        raise PolicyError("Model replay is limited to GET and HEAD requests")
+                    calls += 1
+                    result, response_data, warnings = await replay_bound(
+                        adapter, session, selected_history, auth_profile,
+                        policy, burp_timeout)
+                    path = evidence_store.save_replay(
+                        selected_history, response_data, auth_profile, warnings,
+                        control=control,
+                        effective_request=adapter.effective_request(result))
+                    safe_response = redact_data(response_data)
+                    result_id = results.add(json.dumps(safe_response, ensure_ascii=False))
+                    journal.record("tool_call", tool=name, status="ok" if not warnings else "error",
+                                   result_id=result_id, result_sha256=results.digest(result_id),
+                                   error_kind="auth" if warnings else None)
+                    content = json.dumps({"result_id": result_id, "response": safe_response,
+                                          "warnings": warnings, "evidence_file": str(path)},
+                                         ensure_ascii=False)
                 elif name not in {t["function"]["name"] for t in selected}:
                     raise ValueError(f"Tool {name} was not offered in this model step")
                 elif calls >= max_calls:
@@ -344,6 +400,10 @@ async def main():
                 policy = ToolPolicy()
                 policy.classify_annotated(listed.tools)
                 journal = AuditJournal(args.audit_file)
+                evidence_store = EvidenceStore(".agent-data/evidence")
+                adapter = None
+                selected_history = None
+                signed_out_control = None
                 auth_profile = None
                 print(f"Connected to Burp with MCP {session.protocol_version}. "
                       f"{len(tools)} tools available. Type /tools, /schema NAME, "
@@ -366,6 +426,95 @@ async def main():
                         continue
                     if prompt == "/audit":
                         print(json.dumps(journal.summary(), indent=2))
+                        continue
+                    if prompt == "/adapter":
+                        print("Adapter: " + (adapter.config["send_tool"] if adapter else "not loaded"))
+                        continue
+                    if prompt.startswith("/adapter-snapshot "):
+                        target = prompt[len("/adapter-snapshot "):].strip()
+                        try:
+                            with open(target, "x", encoding="utf-8") as output:
+                                os.chmod(target, 0o600)
+                                json.dump(BurpAdapter.schema_snapshot(tools), output, indent=2)
+                            print("Saved Burp tool schemas to " + target)
+                        except Exception as exc:
+                            print("Could not save schema snapshot: " + str(exc))
+                        continue
+                    if prompt.startswith("/adapter-load "):
+                        try:
+                            adapter = BurpAdapter.load(prompt[len("/adapter-load "):].strip(),
+                                                       tool_map)
+                            policy.register_url_field(adapter.config["send_url_argument"])
+                            policy.set_rule(adapter.config["history_tool"], "read")
+                            policy.set_rule(adapter.config["send_tool"], "send")
+                            print("Loaded typed Burp history and send adapter.")
+                        except Exception as exc:
+                            print("Adapter rejected: " + str(exc))
+                        continue
+                    if prompt.startswith("/adapter-setup "):
+                        target = prompt[len("/adapter-setup "):].strip()
+                        try:
+                            mapping = configure_adapter(tool_map)
+                            with open(target, "x", encoding="utf-8") as output:
+                                os.chmod(target, 0o600)
+                                json.dump(mapping, output, indent=2)
+                            adapter = BurpAdapter(mapping, tool_map)
+                            policy.register_url_field(adapter.config["send_url_argument"])
+                            policy.set_rule(adapter.config["history_tool"], "read")
+                            policy.set_rule(adapter.config["send_tool"], "send")
+                            print("Saved and loaded adapter: " + target)
+                        except Exception as exc:
+                            print("Adapter setup failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/history "):
+                        if adapter is None:
+                            print("Load an adapter first.")
+                        else:
+                            try:
+                                record = await adapter.history(session, prompt[9:].strip(),
+                                                               args.burp_timeout,
+                                                               policy.allowed_origins)
+                                print(json.dumps(adapter.redacted_record(record), indent=2))
+                            except Exception as exc:
+                                print("History lookup failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/session-guide "):
+                        if adapter is None:
+                            print("Load an adapter first.")
+                        else:
+                            try:
+                                auth_profile, selected_history, signed_out_control = await guide_session(
+                                    adapter, session, prompt[len("/session-guide "):].strip(),
+                                    policy, args.burp_timeout)
+                            except Exception as exc:
+                                print("Session guide failed: " + str(exc))
+                        continue
+                    if prompt == "/session-clear":
+                        auth_profile = None
+                        selected_history = None
+                        signed_out_control = None
+                        print("Selected session cleared.")
+                        continue
+                    if prompt.startswith("/replay "):
+                        history_id = prompt[8:].strip()
+                        if not adapter or not selected_history or not auth_profile:
+                            print("Run /session-guide first.")
+                        elif history_id != selected_history.history_id:
+                            print("Replay is limited to the selected history ID.")
+                        else:
+                            try:
+                                result, response_data, warnings = await replay_bound(
+                                    adapter, session, selected_history, auth_profile,
+                                    policy, args.burp_timeout)
+                                path = evidence_store.save_replay(
+                                    selected_history, response_data, auth_profile,
+                                    warnings, control=signed_out_control,
+                                    effective_request=adapter.effective_request(result))
+                                print(json.dumps({"response": redact_data(response_data),
+                                                  "warnings": warnings,
+                                                  "evidence_file": str(path)}, indent=2))
+                            except Exception as exc:
+                                print("Replay failed: " + str(exc))
                         continue
                     if prompt == "/scope":
                         print("Allowed origins: " + (
@@ -486,7 +635,9 @@ async def main():
                         await converse(session, ollama, model, messages, tools, use_pattern,
                                        args.max_model_tools, args.max_tool_calls,
                                        args.ollama_timeout, args.burp_timeout,
-                                       args.num_ctx, results, policy, auth_profile, journal)
+                                       args.num_ctx, results, policy, auth_profile, journal,
+                                       adapter, selected_history, signed_out_control,
+                                       evidence_store)
                     except asyncio.TimeoutError:
                         print(f"Ollama did not respond within {args.ollama_timeout} seconds. "
                               "Try a faster model or increase --ollama-timeout.", file=sys.stderr)
