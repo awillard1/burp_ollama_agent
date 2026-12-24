@@ -206,7 +206,9 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
         print(f"Waiting for Ollama model {model} ...", flush=True)
         context = " ".join(str(item.get("content") or "")[:1000]
                            for item in messages[-4:])
-        selected = select_model_tools(context, all_tools, pattern, max_model_tools,
+        eligible = [tool for tool in all_tools
+                    if tool["function"]["name"] in policy.rules]
+        selected = select_model_tools(context, eligible, pattern, max_model_tools,
                                       max_chars=min(12000, max(3000, (num_ctx or 8192) * 3 // 2)),
                                       pinned=pinned)
         pinned = ()
@@ -236,7 +238,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                 if not isinstance(args, dict):
                     raise ValueError("Tool arguments must be an object")
                 if name == "search_burp_tools":
-                    matches = rank_tools(str(args.get("query", "")), all_tools,
+                    matches = rank_tools(str(args.get("query", "")), eligible,
                                          pattern, max_model_tools)
                     pinned = tuple(t["function"]["name"] for t in matches)
                     content = json.dumps([
@@ -406,8 +408,11 @@ async def main():
                 tool_map = {tool["function"]["name"]: tool["function"] for tool in tools}
                 policy = ToolPolicy()
                 policy.classify_annotated(listed.tools)
+                policy.classify_url_tools(listed.tools)
                 policy.require_burp_scope = True
                 policy.burp_scope = BurpScope.discover(listed.tools, tool_map)
+                if policy.burp_scope is not None:
+                    policy.set_rule(policy.burp_scope.tool_name, "read")
                 journal = AuditJournal(args.audit_file)
                 evidence_store = EvidenceStore(".agent-data/evidence")
                 discovery_store = DiscoveryStore(".agent-data/discovery.sqlite3")
@@ -420,6 +425,10 @@ async def main():
                 print(f"Connected to Burp with MCP {session.protocol_version}. "
                       f"{len(tools)} tools available. Type /tools, /schema NAME, "
                       "/call NAME {json}, /use PATTERN, /quit, or a request.")
+                readiness = policy.readiness(tool_map)
+                print("Burp setup: scope " + (readiness["scope_source"] or "unavailable via MCP")
+                      + f"; {len(readiness['send_tools'])} sending tools auto-classified"
+                      + f"; {len(readiness['manual_tools'])} tools need review. Type /setup for details.")
                 messages = [{"role": "system", "content": SYSTEM_PROMPT
                              + "\nPrior local audit summary: " + json.dumps(journal.summary())}]
                 use_pattern = None
@@ -435,6 +444,14 @@ async def main():
                     if prompt == "/tools":
                         for tool in tools:
                             print(tool["function"]["name"])
+                        continue
+                    if prompt == "/setup":
+                        readiness = policy.readiness(tool_map)
+                        print(json.dumps(readiness, indent=2))
+                        if not readiness["scope_ready"]:
+                            print("Configure scope once in Burp Suite. If Burp MCP exposes a "
+                                  "read-only URL scope tool, map it with /scope-map; "
+                                  "otherwise active requests remain blocked.")
                         continue
                     if prompt == "/audit":
                         print(json.dumps(journal.summary(), indent=2))
@@ -836,7 +853,10 @@ async def main():
                         continue
                     if not prompt:
                         continue
-                    selected = select_model_tools(prompt, tools, use_pattern,
+                    selected = select_model_tools(prompt,
+                                                  [tool for tool in tools if
+                                                   tool["function"]["name"] in policy.rules],
+                                                  use_pattern,
                                                   args.max_model_tools)
                     if not selected:
                         print("No tools fit the selection. Try /use to reset the filter, "
