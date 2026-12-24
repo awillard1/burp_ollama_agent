@@ -285,6 +285,40 @@ class ToolPolicy:
             if getattr(annotations, "read_only_hint", False) is True:
                 self.rules[tool.name] = "read"
 
+    def classify_url_tools(self, mcp_tools):
+        """Classify tools with one required, explicit HTTP target as sending.
+
+        Read-only annotations win. Tools with opaque destinations or multiple
+        URL fields remain unclassified for operator review.
+        """
+        for tool in mcp_tools:
+            if tool.name in self.rules:
+                continue
+            schema = getattr(tool, "input_schema", None) or {}
+            properties = schema.get("properties", {})
+            required = set(schema.get("required", []))
+            url_fields = [name for name, definition in properties.items()
+                          if (name.lower() in self.url_fields or name.lower().endswith("_url"))
+                          and definition.get("type") == "string"]
+            if len(url_fields) != 1 or url_fields[0] not in required:
+                continue
+            # A bare URL may be metadata. Require an active request-shaped tool.
+            name = tool.name.lower()
+            if not any(word in name for word in ("send", "request", "replay", "fetch", "http")):
+                continue
+            self.register_url_field(url_fields[0])
+            self.rules[tool.name] = "send"
+
+    def readiness(self, tool_names):
+        names = sorted(set(tool_names))
+        return {
+            "scope_source": (self.burp_scope.tool_name if self.burp_scope else None),
+            "scope_ready": bool(self.burp_scope) if self.require_burp_scope else True,
+            "read_tools": sorted(name for name in names if self.rules.get(name) == "read"),
+            "send_tools": sorted(name for name in names if self.rules.get(name) == "send"),
+            "manual_tools": sorted(name for name in names if name not in self.rules),
+        }
+
     def check(self, name, arguments, auth_profile=None, auth_discovery=False,
               scope_verified=False):
         kind = self.rules.get(name)
