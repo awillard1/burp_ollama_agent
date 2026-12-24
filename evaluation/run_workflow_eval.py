@@ -18,7 +18,8 @@ from ollama import AsyncClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from agent_core import ResultStore, normalized_origin  # noqa: E402
+from agent_core import ResultStore  # noqa: E402
+from burp_scope import BurpScope  # noqa: E402
 from burp_ollama_agent import SYSTEM_PROMPT, converse, ollama_tools  # noqa: E402
 from workflow import AuditJournal, AuthProfile, ToolPolicy  # noqa: E402
 
@@ -63,7 +64,9 @@ async def evaluate(model, ollama_url):
                 policy = ToolPolicy()
                 policy.classify_annotated(listed.tools)
                 policy.set_rule("send_request", "send")
-                policy.allowed_origins.add(normalized_origin(origin))
+                policy.require_burp_scope = True
+                policy.burp_scope = BurpScope.discover(listed.tools,
+                    {tool["function"]["name"]: tool["function"] for tool in tools})
                 raw = (f"GET /lab/me HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                        "Cookie: sid=lab-session\r\n\r\n")
                 profile = AuthProfile({
