@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Burp Discovery Review</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brandmark">B</span><span>Burp Discovery <small>Local review</small></span></div>
+    <span class="local">● Local only</span>
+  </header>
+  <main>
+    <div class="intro">
+      <div><p class="eyebrow">Discovery workspace</p><h1>Evidence, coverage, and review.</h1>
+        <p>Observations stay separate from candidate findings. Only an operator can confirm a candidate.</p></div>
+      <button id="refresh" type="button">Refresh data</button>
+    </div>
+    <p id="message" class="message" role="status"></p>
+    <section class="metrics" aria-label="Discovery metrics">
+      <article><span>Coverage</span><strong id="coverage">—</strong><small id="coverage-detail">Tested surfaces</small></article>
+      <article><span>Target requests</span><strong id="requests">—</strong><small id="checks">Checks performed</small></article>
+      <article><span>Candidates</span><strong id="candidates-count">—</strong><small id="reviewed">Review status</small></article>
+      <article><span>Callbacks</span><strong id="callbacks">—</strong><small id="callback-detail">Observed / pending</small></article>
+    </section>
+    <div class="coverage-track"><div id="coverage-fill"></div></div>
+    <div class="grid">
+      <section class="panel">
+        <div class="panel-head"><div><p class="eyebrow">Triage</p><h2>Finding candidates</h2></div>
+          <select id="review-filter" aria-label="Filter by review status">
+            <option value="all">All reviews</option><option value="unreviewed">Unreviewed</option>
+            <option value="confirmed">Confirmed</option><option value="rejected">Rejected</option>
+            <option value="inconclusive">Inconclusive</option>
+          </select></div>
+        <div id="candidate-list" class="candidate-list"></div>
+      </section>
+      <section class="panel detail-panel">
+        <div class="panel-head"><div><p class="eyebrow">Selected candidate</p><h2 id="detail-title">Select a candidate</h2></div></div>
+        <div id="detail-meta" class="detail-meta">Choose a row to inspect its evidence and set a review label.</div>
+        <div id="review-actions" class="review-actions"></div>
+        <pre id="evidence" class="evidence" hidden></pre>
+      </section>
+    </div>
+    <div class="grid lower">
+      <section class="panel"><div class="panel-head"><div><p class="eyebrow">Opportunity</p><h2>Untested surfaces</h2></div></div>
+        <div id="untested" class="rows"></div></section>
+      <section class="panel"><div class="panel-head"><div><p class="eyebrow">Recent activity</p><h2>Checks</h2></div></div>
+        <div id="recent-checks" class="rows"></div></section>
+    </div>
+    <footer>Private data stays in the local database. Scope and authentication are enforced when the agent sends requests.</footer>
+  </main>
+</body>
+</html>
