@@ -22,7 +22,8 @@ below remains available when a direct adapter mapping is not yet configured.
    identifies the intended user or role, not a generic page title. The
    endpoint and markers are target-specific; discover them during the
    engagement.
-3. In the agent, run `/scope https://target.example` and classify the exact
+3. In the agent, run `/scope` to verify that a Burp scope membership tool is
+   mapped (see the README), then classify the exact
    MCP request tool with `/tool-policy send TOOL_NAME`. Use `/schema TOOL_NAME`
    to see its current arguments. Send the captured request with
    `/auth-discover TOOL_NAME @/private/path/probe-args.json`. This command is
@@ -78,4 +79,4 @@ cookies. Revalidate after an account change, logout, or session refresh.
 
 Use `/auth-clear` when switching accounts. An authenticated raw request without
 a loaded profile is blocked; unauthenticated requests remain possible when
-explicitly in scope and the sending tool is classified.
+in Burp project scope and the sending tool is classified.
