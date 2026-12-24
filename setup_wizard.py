@@ -1,0 +1,91 @@
+"""Small task-first setup wizard; Burp remains the source of scope and sessions."""
+
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from agent_core import normalized_origin
+from session_guide import guide_session
+from workflow import request_credentials
+
+
+@dataclass
+class WizardResult:
+    profile: object = None
+    history: object = None
+    signed_out_control: object = None
+
+
+def _choose(ask, show, choices):
+    for index, label in enumerate(choices, 1):
+        show(f"  {index}. {label}")
+    while True:
+        answer = ask("Choose a number: ").strip()
+        if answer.isdigit() and 1 <= int(answer) <= len(choices):
+            return int(answer) - 1
+        show("Enter one of the numbers shown above.")
+
+
+async def run_wizard(session, tool_map, policy, adapter, timeout, call,
+                     ask=input, show=print):
+    """Ask for intent first; use only already-discovered capabilities."""
+    choices = []
+    scoped = policy.readiness(tool_map)["scope_ready"]
+    if not scoped:
+        show("Burp did not advertise verifiable scope checks. Active tests need "
+             "that connection capability before they can run.")
+    if scoped and policy.rules.get("browser") == "browser" and "browser" in tool_map:
+        choices.append(("Open an in-scope Burp agent browser", "browser"))
+    if scoped and adapter is not None:
+        choices.append(("Bind an authenticated request from Burp history", "auth"))
+    elif scoped:
+        show("Authenticated replay needs a history/send mapping for this Burp version. "
+             "Run /setup for the specific gap.")
+    choices.append(("Continue to chat with Burp tools", "chat"))
+    show("What would you like to do?")
+    mode = choices[_choose(ask, show, [item[0] for item in choices])][1]
+    if mode == "chat":
+        return WizardResult()
+    if mode == "browser":
+        while True:
+            url = ask("In-scope target URL for the agent browser: ").strip()
+            try:
+                normalized_origin(url)
+                break
+            except ValueError:
+                show("Enter a full http:// or https:// URL already in Burp scope.")
+        await call("browser", {"action": "start", "url": url})
+        show("The agent browser is open. Sign in there if needed, then return control "
+             "to the agent. Burp checks the URL against project scope.")
+        if "browser_dom_invader_read" in tool_map and policy.rules.get(
+                "browser_dom_invader_read") == "read":
+            show("DOM Invader can now be initialized for this agent tab.")
+            if _choose(ask, show, ["Initialize DOM Invader", "Continue to chat"]) == 0:
+                await call("browser_dom_invader_read", {"command": "tasks.list"})
+                show("Navigate or reload the agent tab before reading DOM Invader findings.")
+        return WizardResult()
+    records = await adapter.list_history(session, timeout, policy, limit=500)
+    candidates = []
+    for record in records:
+        lines = record.raw_request.splitlines()
+        first = lines[0].split() if lines else []
+        if (len(first) < 2 or first[0].upper() not in ("GET", "HEAD") or
+                urlsplit(record.url).query):
+            continue
+        try:
+            request_credentials(record.raw_request)
+        except ValueError:
+            continue
+        candidates.append(record)
+        if len(candidates) == 20:
+            break
+    if not candidates:
+        show("No suitable GET or HEAD identity request is in Burp history yet. "
+             "Sign in through Burp, visit a harmless account page, then run /wizard again.")
+        return WizardResult()
+    show("Choose a captured request that identifies the account you intend to use:")
+    labels = [f"{item.history_id}: {item.raw_request.split()[0]} {item.url}"
+              for item in candidates]
+    record = candidates[_choose(ask, show, labels)]
+    profile, selected, signed_out = await guide_session(
+        adapter, session, record.history_id, policy, timeout, ask=ask, show=show)
+    return WizardResult(profile, selected, signed_out)
