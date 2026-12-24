@@ -154,7 +154,7 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                                            blocked_raw, 5, policy)
                     checker = policy.burp_scope
                     policy.burp_scope = None
-                    with self.assertRaisesRegex(ValueError, "no mapped scope"):
+                    with self.assertRaisesRegex(ValueError, "neither a scope checker nor verified scope enforcement"):
                         await adapter.send(session, f"http://127.0.0.1:{port}/lab/blocked",
                                            blocked_raw, 5, policy)
                     policy.burp_scope = checker
