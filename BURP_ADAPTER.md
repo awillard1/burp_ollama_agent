@@ -28,7 +28,8 @@ handling, set `effective_request_path`. The agent checks its credential
 fingerprint against the selected session. Without that field, replay evidence
 is marked **authentication unverified**. If the tool exposes a boolean option
 to apply Burp session-handling rules, set `session_handling_argument` to that
-input name; the adapter passes `true`. Do not invent either capability in a
+input name; the adapter passes `true` for signed-in probes and replays, and
+`false` for the signed-out control. Do not invent either capability in a
 mapping when Burp does not expose it.
 
 ## Guided replay
