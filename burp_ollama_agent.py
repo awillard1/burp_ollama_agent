@@ -13,14 +13,15 @@ import sys
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from jsonschema import ValidationError, validate
 
 from burp_adapter import BurpAdapter, configure_adapter, replay_bound
+from burp_scope import BurpScope
 from evidence import EvidenceStore
 from session_guide import guide_session, without_credentials
-from discovery_store import DiscoveryStore, surface_from_record
+from discovery_store import DiscoveryStore, js_routes, surface_from_record
 from discovery_engine import compare_roles, paired_query_check, run_workflow
 
 from agent_core import (FINDING_TOOL, RESULT_TOOL, SEARCH_TOOL, ResultStore,
@@ -166,15 +167,16 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
     if auth_profile is not None and policy.rules.get(name) == "send":
         arguments = auth_profile.prepare_outbound(arguments)
     validate(arguments, tool_map[name]["parameters"])
-    origin = policy.check(name, arguments, auth_profile)
+    origin = await policy.authorize(session, timeout, name, arguments, auth_profile)
     if origin is not None and auth_profile is not None:
         if policy.rules.get(auth_profile.probe_tool) != "send":
             raise ValueError("Authentication probe tool must be classified as send")
         if auth_profile.probe_tool not in tool_map:
             raise ValueError("Authentication probe tool is unavailable")
         validate(auth_profile.probe_args, tool_map[auth_profile.probe_tool]["parameters"])
-        policy.check(auth_profile.probe_tool, auth_profile.probe_args, auth_profile)
-        await asyncio.wait_for(auth_profile.verify(session, timeout), timeout + 5)
+        await policy.authorize(session, timeout, auth_profile.probe_tool,
+                               auth_profile.probe_args, auth_profile)
+        await asyncio.wait_for(auth_profile.verify(session, timeout, policy), timeout + 5)
     content, result = await call_burp(session, name, arguments, timeout)
     auth_warning = auth_profile.assess_active_response(result) if origin is not None and auth_profile else None
     if auth_warning:
@@ -268,7 +270,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                 elif name == "inspect_burp_history" and adapter is not None:
                     validate(args, INSPECT_HISTORY_TOOL["function"]["parameters"])
                     record = await adapter.history(session, args["history_id"],
-                                                   burp_timeout, policy.allowed_origins)
+                                                   burp_timeout, policy)
                     content = json.dumps(adapter.redacted_record(record), ensure_ascii=False)
                 elif name == "replay_bound_history" and adapter is not None:
                     validate(args, REPLAY_HISTORY_TOOL["function"]["parameters"])
@@ -404,6 +406,8 @@ async def main():
                 tool_map = {tool["function"]["name"]: tool["function"] for tool in tools}
                 policy = ToolPolicy()
                 policy.classify_annotated(listed.tools)
+                policy.require_burp_scope = True
+                policy.burp_scope = BurpScope.discover(listed.tools, tool_map)
                 journal = AuditJournal(args.audit_file)
                 evidence_store = EvidenceStore(".agent-data/evidence")
                 discovery_store = DiscoveryStore(".agent-data/discovery.sqlite3")
@@ -481,7 +485,7 @@ async def main():
                             try:
                                 record = await adapter.history(session, prompt[9:].strip(),
                                                                args.burp_timeout,
-                                                               policy.allowed_origins)
+                                                               policy)
                                 print(json.dumps(adapter.redacted_record(record), indent=2))
                             except Exception as exc:
                                 print("History lookup failed: " + str(exc))
@@ -529,7 +533,7 @@ async def main():
                             if not adapter:
                                 raise ValueError("Load an adapter first")
                             records = await adapter.list_history(
-                                session, args.burp_timeout, policy.allowed_origins)
+                                session, args.burp_timeout, policy)
                             keys = discovery_store.add_history(records, active_role)
                             print(f"Indexed {len(records)} in-scope history requests into {len(set(keys))} surfaces.")
                         except Exception as exc:
@@ -540,15 +544,38 @@ async def main():
                             parts = shlex.split(prompt)
                             if len(parts) != 3:
                                 raise ValueError("Usage: /coverage-openapi|/coverage-js FILE ORIGIN")
-                            if normalized_origin(parts[2]) not in policy.allowed_origins:
-                                raise ScopeError("Source origin is outside allowed scope")
+                            normalized_origin(parts[2])
                             source = Path(parts[1])
                             if source.stat().st_size > 1024 * 1024:
                                 raise ValueError("Source file exceeds 1 MiB")
                             value = source.read_text(encoding="utf-8")
-                            keys = (discovery_store.add_openapi(json.loads(value), parts[2], active_role)
-                                    if parts[0] == "/coverage-openapi" else
-                                    discovery_store.add_js_routes(value, parts[2], active_role))
+                            if parts[0] == "/coverage-openapi":
+                                spec = json.loads(value)
+                                scoped_paths = {}
+                                for path, operations in spec.get("paths", {}).items():
+                                    if not path.startswith("/") or path.startswith("//"):
+                                        continue
+                                    try:
+                                        await policy.assert_url(session, urljoin(parts[2], path),
+                                                                args.burp_timeout)
+                                        scoped_paths[path] = operations
+                                    except ScopeError as exc:
+                                        if str(exc) != "URL is outside Burp Suite project scope":
+                                            raise
+                                keys = discovery_store.add_openapi({"paths": scoped_paths},
+                                                                   parts[2], active_role)
+                            else:
+                                scoped_routes = []
+                                for route in js_routes(value):
+                                    try:
+                                        await policy.assert_url(session, urljoin(parts[2], route),
+                                                                args.burp_timeout)
+                                        scoped_routes.append(route)
+                                    except ScopeError as exc:
+                                        if str(exc) != "URL is outside Burp Suite project scope":
+                                            raise
+                                keys = discovery_store.add_js_routes(value, parts[2],
+                                                                      active_role, scoped_routes)
                             print(f"Indexed {len(set(keys))} surfaces from {source.name}.")
                         except Exception as exc:
                             print("Coverage source failed: " + str(exc))
@@ -579,7 +606,7 @@ async def main():
                             if not adapter or len(roles) < 2:
                                 raise ValueError("Load an adapter and bind at least two roles")
                             record = await adapter.history(session, prompt[len("/compare-roles "):].strip(),
-                                                           args.burp_timeout, policy.allowed_origins)
+                                                           args.burp_timeout, policy)
                             result = await compare_roles(adapter, session, record, roles,
                                                          policy, args.burp_timeout,
                                                          evidence_store, discovery_store)
@@ -596,7 +623,7 @@ async def main():
                             if not adapter or not auth_profile:
                                 raise ValueError("Load an adapter and bind a session first")
                             record = await adapter.history(session, parts[1], args.burp_timeout,
-                                                           policy.allowed_origins)
+                                                           policy)
                             record = replace(record, raw_request=without_credentials(record.raw_request))
                             callback_value = None
                             callback_token = None
@@ -664,23 +691,22 @@ async def main():
                             print("Review failed: " + str(exc))
                         continue
                     if prompt == "/scope":
-                        print("Allowed origins: " + (
-                            ", ".join(f"{scheme}://{host}:{port}"
-                                      for scheme, host, port in sorted(policy.allowed_origins))
-                            or "none"))
+                        print("Burp scope tool: " + (policy.burp_scope.tool_name
+                              if policy.burp_scope else "not mapped; use /scope-map TOOL URL_ARG RESULT_PATH"))
+                        continue
+                    if prompt.startswith("/scope-map "):
+                        try:
+                            parts = shlex.split(prompt)
+                            if len(parts) != 4 or policy.rules.get(parts[1]) != "read":
+                                raise ValueError("Usage: /scope-map READ_TOOL URL_ARG BOOLEAN_RESULT_PATH")
+                            policy.burp_scope = BurpScope(parts[1], parts[2], parts[3], tool_map)
+                            print("Burp scope membership tool mapped: " + parts[1])
+                        except Exception as exc:
+                            print("Scope mapping failed: " + str(exc))
                         continue
                     if prompt.startswith("/scope "):
-                        value = prompt[7:].strip()
-                        if value == "clear":
-                            policy.allowed_origins.clear()
-                            print("Allowed origins cleared.")
-                        else:
-                            try:
-                                origin = normalized_origin(value)
-                                policy.allowed_origins.add(origin)
-                                print(f"Allowed origin: {origin[0]}://{origin[1]}:{origin[2]}")
-                            except ValueError as exc:
-                                print(f"Invalid origin: {exc}")
+                        print("Scope is read from Burp. Use /scope to inspect the mapping; "
+                              "configure target scope in Burp Suite.")
                         continue
                     if prompt == "/tool-policy":
                         for name, kind in sorted(policy.rules.items()):
@@ -721,7 +747,8 @@ async def main():
                             validate(probe_args, tool_map[parts[1]]["parameters"])
                             if policy.rules.get(parts[1]) != "send":
                                 raise ValueError("Classify the probe tool as send first")
-                            policy.check(parts[1], probe_args, auth_discovery=True)
+                            await policy.authorize(session, args.burp_timeout,
+                                                   parts[1], probe_args, auth_discovery=True)
                             await call_burp(session, parts[1], probe_args, args.burp_timeout)
                             journal.record("auth_discovery", tool=parts[1], status="ok")
                             print("Choose distinct logged-in and signed-out response markers, "
