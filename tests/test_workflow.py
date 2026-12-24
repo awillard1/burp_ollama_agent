@@ -35,6 +35,28 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.policy.check("send_request", {"history_id": "1"})
 
+    def test_auto_classifies_explicit_url_tools_only(self):
+        def tool(name, properties, required, read_only=False):
+            return SimpleNamespace(name=name,
+                input_schema={"type": "object", "properties": properties,
+                              "required": required},
+                annotations=SimpleNamespace(read_only_hint=read_only))
+        tools = [
+            tool("get_history", {}, [], True),
+            tool("send_request", {"url": {"type": "string"},
+                                  "raw_request": {"type": "string"}},
+                 ["url", "raw_request"]),
+            tool("replay_id", {"history_id": {"type": "string"}}, ["history_id"]),
+            tool("send_ambiguous", {"url": {"type": "string"},
+                                    "backup_url": {"type": "string"}}, ["url"]),
+        ]
+        self.policy.classify_annotated(tools)
+        self.policy.classify_url_tools(tools)
+        self.assertEqual(self.policy.rules, {"get_history": "read",
+                                              "send_request": "send"})
+        report = self.policy.readiness([item.name for item in tools])
+        self.assertEqual(report["manual_tools"], ["replay_id", "send_ambiguous"])
+
     def test_authenticated_replay_must_use_bound_credentials(self):
         self.policy.set_rule("send_request", "send")
         args = {"url": "https://lab.example/a", "raw_request": AUTH_REQUEST}
