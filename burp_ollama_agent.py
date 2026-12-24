@@ -73,6 +73,10 @@ For every security finding, cite result IDs and explain the observed response si
 Call it a hypothesis unless a matching control comparison supports it; only an
 operator can mark a finding confirmed. Never infer authentication merely from a
 historical Cookie header: the live authentication probe must pass.
+Do not infer why a Burp tool failed from an open browser window or a failed
+session lookup. Do not invent Burp menu paths or setup steps. If a tool fails,
+report its exact error and say what remains unverified. Ask for the tool schema
+or Burp version when a product-specific instruction is needed.
 """
 
 
@@ -143,11 +147,14 @@ def result_text(result):
         else:
             parts.append(str(item))
     structured = getattr(result, "structured_content", None)
+    structured_error = (isinstance(structured, dict) and (
+        bool(structured.get("error")) or structured.get("success") is False or
+        str(structured.get("status", "")).lower() == "error"))
     if structured is not None:
         structured_text = json.dumps(redact_data(structured), ensure_ascii=False)
         if structured_text not in parts:
             parts.append(structured_text)
-    return redact(("ERROR: " if getattr(result, "is_error", False) else "")
+    return redact(("ERROR: " if getattr(result, "is_error", False) or structured_error else "")
                   + ("\n".join(parts) or "[empty result]"))
 
 
@@ -222,13 +229,16 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
         response = await asyncio.wait_for(ollama.chat(**chat_args), timeout=ollama_timeout)
         message = response.message
         messages.append(message.model_dump(exclude_none=True))
-        if message.content:
+        if message.content and not message.tool_calls:
             print(f"\nAgent: {message.content}")
         if not message.tool_calls:
             return
         if not chat_args["tools"]:
             print("Ollama requested a tool after the tool-call limit; ending this turn.")
             return
+        burp_failure = None
+        burp_success = False
+        selected_names = {tool["function"]["name"] for tool in selected}
         for call in message.tool_calls:
             name = call.function.name
             try:
@@ -299,7 +309,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                     content = json.dumps({"result_id": result_id, "response": safe_response,
                                           "warnings": warnings, "evidence_file": str(path)},
                                          ensure_ascii=False)
-                elif name not in {t["function"]["name"] for t in selected}:
+                elif name not in selected_names:
                     raise ValueError(f"Tool {name} was not offered in this model step")
                 elif calls >= max_calls:
                     content = "ERROR: Tool-call limit reached for this turn."
@@ -309,6 +319,14 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                     content = await execute_tool(session, name, args, burp_timeout,
                                                  tool_map, policy, auth_profile,
                                                  results, journal)
+                    try:
+                        tool_text = json.loads(content).get("text", "")
+                    except (ValueError, TypeError, AttributeError):
+                        tool_text = content
+                    if str(tool_text).startswith(("ERROR:", "WARNING:")):
+                        burp_failure = name
+                    else:
+                        burp_success = True
             except asyncio.TimeoutError:
                 content = f"ERROR: Burp tool {name} timed out after {burp_timeout} seconds."
                 print(content, flush=True)
@@ -321,7 +339,14 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                         "schema" if isinstance(exc, ValidationError) else "other")
                 journal.record("blocked_tool_call", tool=name, status="error",
                                error_kind=kind)
+                if name in selected_names:
+                    burp_failure = name
             messages.append({"role": "tool", "tool_name": name, "content": content})
+        if burp_failure and not burp_success:
+            print("Agent: Burp tool " + burp_failure + " failed. Its exact response is shown "
+                  "above; no browser state or Burp menu path can be inferred from it. "
+                  "Use /schema " + burp_failure + " to inspect its expected arguments.")
+            return
         if calls >= max_calls:
             print("\nTool-call limit reached; asking Ollama for a final summary.")
 
