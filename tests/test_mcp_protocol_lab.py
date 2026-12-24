@@ -44,14 +44,15 @@ class MCPProtocolLabTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(names, {"get_history", "send_request", "is_in_scope"})
                     policy = ToolPolicy()
                     policy.classify_annotated(listed.tools)
+                    policy.classify_url_tools(listed.tools)
                     self.assertEqual(policy.rules["get_history"], "read")
+                    self.assertEqual(policy.rules["send_request"], "send")
                     history = await session.call_tool("get_history", arguments={})
                     self.assertIn("history-1", str(history.structured_content))
                     origin = f"http://127.0.0.1:{port}"
                     raw = (f"GET /lab/me HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                            "Cookie: sid=lab-session\r\n\r\n")
                     args = {"url": origin + "/lab/me", "raw_request": raw}
-                    policy.set_rule("send_request", "send")
                     policy.allowed_origins.add(normalized_origin(origin))
                     profile = AuthProfile({
                         "origin": origin, "probe_tool": "send_request",
