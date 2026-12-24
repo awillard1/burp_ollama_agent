@@ -160,7 +160,8 @@ class DiscoveryStore:
 
     def record_check(self, surface_key, check_class, outcome, request_count,
                      evidence_file=None):
-        if outcome not in {"no_signal", "candidate", "pending_callback", "blocked"}:
+        if outcome not in {"no_signal", "signal_only", "candidate",
+                           "pending_callback", "blocked", "assertion_failed"}:
             raise ValueError("Unsupported check outcome")
         with self._connect() as db:
             db.execute("""INSERT INTO checks
@@ -185,6 +186,42 @@ class DiscoveryStore:
                                 (label, candidate_id))
             if cursor.rowcount != 1:
                 raise ValueError("Candidate not found")
+
+    def candidates(self, limit=100):
+        if not 1 <= limit <= 200:
+            raise ValueError("Candidate limit must be between 1 and 200")
+        with self._connect() as db:
+            rows = db.execute("""SELECT c.id, c.candidate_class, c.review_label,
+                c.evidence_file, c.created_at, s.origin, s.path, s.method,
+                s.parameter, s.role FROM candidates c
+                LEFT JOIN surfaces s ON s.key=c.surface_key
+                ORDER BY c.id DESC LIMIT ?""", (limit,)).fetchall()
+        return [{"id": i, "class": kind, "review": label, "evidence_file": evidence,
+                 "created_at": created, "origin": origin, "path": path,
+                 "method": method, "parameter": parameter, "role": role}
+                for i, kind, label, evidence, created, origin, path, method,
+                parameter, role in rows]
+
+    def candidate(self, candidate_id):
+        with self._connect() as db:
+            row = db.execute("""SELECT id, candidate_class, review_label, evidence_file,
+                created_at FROM candidates WHERE id=?""", (candidate_id,)).fetchone()
+        return {"id": row[0], "class": row[1], "review": row[2],
+                "evidence_file": row[3], "created_at": row[4]} if row else None
+
+    def checks(self, limit=100):
+        if not 1 <= limit <= 200:
+            raise ValueError("Check limit must be between 1 and 200")
+        with self._connect() as db:
+            rows = db.execute("""SELECT c.id, c.check_class, c.outcome,
+                c.request_count, c.created_at, s.path, s.method, s.parameter,
+                s.role FROM checks c LEFT JOIN surfaces s ON s.key=c.surface_key
+                ORDER BY c.id DESC LIMIT ?""", (limit,)).fetchall()
+        return [{"id": i, "class": kind, "outcome": outcome, "requests": requests,
+                 "created_at": created, "path": path, "method": method,
+                 "parameter": parameter, "role": role}
+                for i, kind, outcome, requests, created, path, method,
+                parameter, role in rows]
 
     def register_callback(self, surface_key, ttl_hours=24):
         token = secrets.token_urlsafe(18)
