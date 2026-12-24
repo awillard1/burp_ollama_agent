@@ -1,0 +1,14 @@
+{
+  "history_tool": "get_history",
+  "history_arguments": {},
+  "history_items_path": "requests",
+  "history_id_path": "id",
+  "history_url_path": "url",
+  "history_request_path": "raw_request",
+  "send_tool": "send_request",
+  "send_url_argument": "url",
+  "send_request_argument": "raw_request",
+  "send_status_path": "response.status",
+  "send_body_path": "response.body",
+  "effective_request_path": "effective_request"
+}
