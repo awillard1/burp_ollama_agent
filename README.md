@@ -36,6 +36,11 @@ as the authoritative boundary. For captured authenticated requests, follow
 [the session workflow](AUTHENTICATION.md); the client verifies a live probe
 before each authenticated send.
 
+For a guided setup that avoids writing a credential profile, map the installed
+Burp tools as described in [Burp tool adapter](BURP_ADAPTER.md), then run
+`/session-guide HISTORY_ID`. The typed `replay_bound_history` model tool
+resolves the selected history request and saves a redacted evidence package.
+
 Omit `--model` to choose from installed Ollama models at startup. Use `--burp-url` or `--ollama-url` if either endpoint differs. Type `/tools` to list tool names, `/schema NAME` to inspect one tool's arguments, `/call NAME {}` to call a no-argument tool directly, or `/quit` to exit. For tools with arguments, use `/call NAME {"argument":"value"}` following the displayed schema. Direct `/call` bypasses Ollama, which helps distinguish a slow or incompatible model from a Burp MCP issue. The script prints `Waiting for Ollama...` before model generation and `Calling Burp tool...` before MCP calls. The default timeouts are 180 seconds for each model response and 60 seconds for each Burp tool; change them with `--ollama-timeout` and `--burp-timeout`. The default limit is 20 Burp tool calls per prompt; change it with `--max-tool-calls`.
 
 Set Ollama's context window for this agent with `--num-ctx`, for example `--num-ctx 8192`. The script passes it as Ollama's `options.num_ctx` on every model call. Larger values use more memory and can slow responses. If omitted, Ollama uses the model or server default.
@@ -58,7 +63,8 @@ an exact schema or `/call NAME {}` to call it directly. Increase
 Use `/call NAME @/private/path/arguments.json` for a request containing
 credentials. The file must have owner-only permissions on macOS/Linux. The
 agent's `record_finding` helper records hypotheses and findings supported by
-control results; only an operator can confirm a vulnerability.
+control results in redacted evidence packages; only an operator can confirm a
+vulnerability.
 
 The Burp token is entered at runtime and is never written to a project file. If you shared a screenshot containing a live token, rotate it in Burp before using this script.
 
@@ -73,6 +79,8 @@ reports task completion, tool calls, blocked calls, and request count. Neither
 check proves compatibility with your installed Burp version: validate the
 connection, tool schemas, and scope behavior in your local Burp setup before
 using the agent on a target.
+For an operator-driven benchmark against Burp itself, follow
+[Burp tool adapter](BURP_ADAPTER.md#benchmarks).
 
 ## Connection refused on Windows
 
