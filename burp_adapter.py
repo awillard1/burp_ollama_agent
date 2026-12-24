@@ -79,6 +79,42 @@ class BurpAdapter:
         validate(args, self.tool_map[config["send_tool"]]["parameters"])
         return args
 
+    def _record(self, item, allowed_origins):
+        config = self.config
+        url = get_path(item, config["history_url_path"])
+        if normalized_origin(url) not in allowed_origins:
+            raise ScopeError("History request is outside allowed origins")
+        raw = get_path(item, config["history_request_path"])
+        if not isinstance(raw, str) or not raw:
+            raise ValueError("History request has no raw HTTP request")
+        status_path = config.get("history_status_path")
+        body_path = config.get("history_body_path")
+        return HistoryRecord(str(get_path(item, config["history_id_path"])), url, raw,
+                             int(get_path(item, status_path)) if status_path else None,
+                             str(get_path(item, body_path)) if body_path else None)
+
+    async def list_history(self, session, timeout, allowed_origins, limit=500):
+        config = self.config
+        name = config["history_tool"]
+        args = dict(config.get("history_arguments", {}))
+        if config.get("history_id_argument"):
+            raise ValueError("Adapter history tool requires an ID; bulk coverage needs a list tool")
+        validate(args, self.tool_map[name]["parameters"])
+        result = await session.call_tool(name, arguments=args,
+                                         read_timeout_seconds=timeout)
+        if getattr(result, "is_error", False) or result.structured_content is None:
+            raise ValueError("Burp history tool did not return structured data")
+        items = get_path(result.structured_content, config["history_items_path"])
+        if not isinstance(items, list):
+            raise ValueError("History items path must resolve to a list")
+        records = []
+        for item in items[:limit]:
+            try:
+                records.append(self._record(item, allowed_origins))
+            except ScopeError:
+                continue
+        return records
+
     async def history(self, session, history_id, timeout, allowed_origins):
         config = self.config
         name = config["history_tool"]
@@ -96,17 +132,7 @@ class BurpAdapter:
                       if str(get_path(item, config["history_id_path"])) == str(history_id)), None)
         if match is None:
             raise ValueError("History ID was not found")
-        url = get_path(match, config["history_url_path"])
-        if normalized_origin(url) not in allowed_origins:
-            raise ScopeError("History request is outside allowed origins")
-        raw = get_path(match, config["history_request_path"])
-        if not isinstance(raw, str) or not raw:
-            raise ValueError("History request has no raw HTTP request")
-        status_path = config.get("history_status_path")
-        body_path = config.get("history_body_path")
-        return HistoryRecord(str(history_id), url, raw,
-                             int(get_path(match, status_path)) if status_path else None,
-                             str(get_path(match, body_path)) if body_path else None)
+        return self._record(match, allowed_origins)
 
     async def send(self, session, url, raw_request, timeout, policy,
                    auth_profile=None, auth_discovery=False,
