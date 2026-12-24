@@ -49,6 +49,28 @@ class BurpScope:
         return candidates[0] if len(candidates) == 1 else None
 
     @staticmethod
+    def server_enforces_scope(tools):
+        """Recognize Burp's scope-management tool when it promises server checks.
+
+        This tool cannot answer membership queries. In this mode Burp decides
+        scope at the sending tool; the client still validates explicit URLs.
+        """
+        for tool in tools:
+            if tool.name != "scope":
+                continue
+            schema = getattr(tool, "input_schema", None) or {}
+            properties = schema.get("properties", {})
+            actions = properties.get("action", {}).get("enum", [])
+            description = (getattr(tool, "description", None) or "").lower()
+            if ("action" in schema.get("required", []) and
+                    {"add", "remove"} <= set(actions) and
+                    properties.get("urls", {}).get("type") == "array" and
+                    "target scope" in description and
+                    "reject any url" in description):
+                return True
+        return False
+
+    @staticmethod
     def _automatic_result(value):
         matches = []
         def walk(item, depth=0):
