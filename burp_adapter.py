@@ -68,14 +68,14 @@ class BurpAdapter:
             "input_schema": tool["function"]["parameters"],
         } for tool in tools}
 
-    def send_arguments(self, url, raw_request):
+    def send_arguments(self, url, raw_request, session_handling=True):
         config = self.config
         args = {
             config["send_url_argument"]: url,
             config["send_request_argument"]: raw_request,
         }
         if config.get("session_handling_argument"):
-            args[config["session_handling_argument"]] = True
+            args[config["session_handling_argument"]] = bool(session_handling)
         validate(args, self.tool_map[config["send_tool"]]["parameters"])
         return args
 
@@ -109,9 +109,10 @@ class BurpAdapter:
                              str(get_path(match, body_path)) if body_path else None)
 
     async def send(self, session, url, raw_request, timeout, policy,
-                   auth_profile=None, auth_discovery=False):
+                   auth_profile=None, auth_discovery=False,
+                   session_handling=True):
         name = self.config["send_tool"]
-        args = self.send_arguments(url, raw_request)
+        args = self.send_arguments(url, raw_request, session_handling)
         if auth_profile is not None:
             args = auth_profile.prepare_outbound(args)
         origin = policy.check(name, args, auth_profile,
