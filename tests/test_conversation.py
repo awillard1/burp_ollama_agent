@@ -5,7 +5,7 @@ import tempfile
 from types import SimpleNamespace
 
 from agent_core import ResultStore, normalized_origin
-from burp_ollama_agent import converse, result_text
+from burp_ollama_agent import browser_session_tools, converse, result_text
 from evidence import EvidenceStore
 from workflow import AuditJournal, ToolPolicy
 
@@ -62,33 +62,57 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                 self.calls += 1
                 if self.calls == 1:
                     return SimpleNamespace(message=Message(calls=[
-                        ("browser_open", {"url": "https://allowed.example/"})]))
+                        ("browser_dom_invader_read", {"command": "tasks.list"})]))
                 return SimpleNamespace(message=Message(
                     "Try Tools > Browser to initialize the session."))
 
         class BrowserSession:
             async def call_tool(self, *_args, **_kwargs):
                 return SimpleNamespace(is_error=True, structured_content=None,
-                    content=[SimpleNamespace(type="text", text="No browser session available")])
+                    content=[SimpleNamespace(type="text",
+                        text='{"error": "No browser session is open for this session."}')])
 
-        tool = {"type": "function", "function": {"name": "browser_open",
-            "description": "Open browser", "parameters": {"type": "object",
-            "properties": {"url": {"type": "string"}}, "required": ["url"]}}}
+        tool = {"type": "function", "function": {"name": "browser_dom_invader_read",
+            "description": "Read DOM Invader", "parameters": {"type": "object",
+            "properties": {}}}}
+        starter = {"type": "function", "function": {"name": "browser",
+            "description": "Burp browser", "parameters": {"type": "object",
+            "properties": {"action": {"type": "string", "enum": ["start", "navigate"]},
+                           "url": {"type": "string"}}, "required": ["action"]}}}
         policy = ToolPolicy()
-        policy.set_rule("browser_open", "send")
-        policy.allowed_origins.add(normalized_origin("https://allowed.example/"))
+        policy.set_rule("browser_dom_invader_read", "read")
         ollama = BrowserOllama()
         with tempfile.TemporaryDirectory() as directory:
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 await converse(BrowserSession(), ollama, "test",
                     [{"role": "system", "content": "rules"},
-                     {"role": "user", "content": "open browser"}], [tool], None,
+                     {"role": "user", "content": "open browser"}], [tool, starter], None,
                     8, 3, 10, 10, None, ResultStore(), policy, None,
                     AuditJournal(directory + "/audit.jsonl"))
         self.assertEqual(ollama.calls, 1)
-        self.assertIn("No browser session available", output.getvalue())
+        self.assertIn("No browser session is open for this session", output.getvalue())
+        self.assertIn('/call browser {"action":"start"', output.getvalue())
         self.assertNotIn("Tools > Browser", output.getvalue())
+
+    async def test_browser_session_candidates_use_discovered_schemas(self):
+        tools = [{"function": {"name": "browser_session_open",
+                  "parameters": {"properties": {"url": {"type": "string"}},
+                                 "required": ["url"]}}},
+                 {"function": {"name": "browser_dom_invader_read",
+                  "parameters": {"properties": {}}}},
+                 {"function": {"name": "browser",
+                  "parameters": {"properties": {"command": {"type": "string",
+                                                  "enum": ["tabs.open", "tabs.list"]}},
+                                 "required": ["command"]}}}]
+        self.assertEqual(browser_session_tools(tools), [
+            {"name": "browser_session_open", "possible_session_start": True,
+             "required_arguments": {"url": "string"}, "actions": [], "commands": []},
+            {"name": "browser_dom_invader_read", "possible_session_start": False,
+             "required_arguments": {}, "actions": [], "commands": []},
+            {"name": "browser", "possible_session_start": True,
+             "required_arguments": {"command": "string"},
+             "actions": [], "commands": ["tabs.open", "tabs.list"]}])
 
     async def test_compacted_chat_has_system_only_first(self):
         class StrictOllama:
