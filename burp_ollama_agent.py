@@ -95,6 +95,34 @@ def ollama_tools(mcp_tools):
     ]
 
 
+def browser_session_tools(tools):
+    """Show exact Burp-advertised browser tools and likely starters."""
+    candidates = []
+    for tool in tools:
+        function = tool["function"]
+        name = function["name"]
+        words = set(name.lower().replace("-", "_").split("_"))
+        if "browser" not in words:
+            continue
+        starter = name.lower() == "browser" or bool(words.intersection(
+            {"open", "start", "create", "new", "launch", "navigate", "goto", "visit", "load"}))
+        schema = function.get("parameters") or {}
+        properties = schema.get("properties", {})
+        candidates.append({
+            "name": name,
+            "possible_session_start": starter,
+            "required_arguments": {key: properties.get(key, {}).get("type", "unspecified")
+                                   for key in schema.get("required", [])},
+            "actions": (properties.get("action", {}).get("enum", [])[:40]
+                        if isinstance(properties.get("action", {}).get("enum", []), list)
+                        else []),
+            "commands": (properties.get("command", {}).get("enum", [])[:40]
+                         if isinstance(properties.get("command", {}).get("enum", []), list)
+                         else []),
+        })
+    return candidates
+
+
 def compact_schema(value, key=None):
     if isinstance(value, dict):
         return {
@@ -175,7 +203,7 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
         arguments = auth_profile.prepare_outbound(arguments)
     validate(arguments, tool_map[name]["parameters"])
     origin = await policy.authorize(session, timeout, name, arguments, auth_profile)
-    if origin is not None and auth_profile is not None:
+    if origin is not None and auth_profile is not None and policy.rules.get(name) == "send":
         if policy.rules.get(auth_profile.probe_tool) != "send":
             raise ValueError("Authentication probe tool must be classified as send")
         if auth_profile.probe_tool not in tool_map:
@@ -185,7 +213,9 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
                                auth_profile.probe_args, auth_profile)
         await asyncio.wait_for(auth_profile.verify(session, timeout, policy), timeout + 5)
     content, result = await call_burp(session, name, arguments, timeout)
-    auth_warning = auth_profile.assess_active_response(result) if origin is not None and auth_profile else None
+    auth_warning = (auth_profile.assess_active_response(result)
+                    if origin is not None and auth_profile and policy.rules.get(name) == "send"
+                    else None)
     if auth_warning:
         content = "WARNING: " + auth_warning + "\n" + content
     result_id = results.add(content)
@@ -237,6 +267,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
             print("Ollama requested a tool after the tool-call limit; ending this turn.")
             return
         burp_failure = None
+        burp_failure_text = ""
         burp_success = False
         selected_names = {tool["function"]["name"] for tool in selected}
         for call in message.tool_calls:
@@ -325,6 +356,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                         tool_text = content
                     if str(tool_text).startswith(("ERROR:", "WARNING:")):
                         burp_failure = name
+                        burp_failure_text = str(tool_text)
                     else:
                         burp_success = True
             except asyncio.TimeoutError:
@@ -341,11 +373,35 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                                error_kind=kind)
                 if name in selected_names:
                     burp_failure = name
+                    burp_failure_text = str(exc)
             messages.append({"role": "tool", "tool_name": name, "content": content})
         if burp_failure and not burp_success:
-            print("Agent: Burp tool " + burp_failure + " failed. Its exact response is shown "
-                  "above; no browser state or Burp menu path can be inferred from it. "
-                  "Use /schema " + burp_failure + " to inspect its expected arguments.")
+            if (burp_failure.startswith("browser_") and
+                    "no browser session is open for this session" in burp_failure_text.lower()):
+                browser_tools = browser_session_tools(all_tools)
+                candidates = [item for item in browser_tools if item["possible_session_start"]]
+                print("Agent: Burp reports no browser session for this MCP connection. "
+                      "The open browser window alone does not establish one.")
+                if candidates:
+                    print("Browser-session tools advertised by Burp: " +
+                          json.dumps(candidates, ensure_ascii=False))
+                    if any(item["name"] == "browser" and "start" in item["actions"]
+                           for item in candidates):
+                        print('Start this MCP session\'s agent tab with '
+                              '/call browser {"action":"start","url":"https://YOUR_IN_SCOPE_TARGET/"}. '
+                              'Then call /call browser_dom_invader_read {"command":"tasks.list"}. '
+                              'The first DOM Invader call instruments future page loads; '
+                              'navigate or reload afterward before reading findings.')
+                    else:
+                        print("Inspect the relevant tool with /schema NAME before using it.")
+                else:
+                    print("No obvious session-start tool was identified by name. "
+                          "Inspect the advertised browser tools with /browser-tools; "
+                          "the agent cannot infer how to initialize a session.")
+            else:
+                print("Agent: Burp tool " + burp_failure + " failed. Its exact response is shown "
+                      "above; no browser state or Burp menu path can be inferred from it. "
+                      "Use /schema " + burp_failure + " to inspect its expected arguments.")
             return
         if calls >= max_calls:
             print("\nTool-call limit reached; asking Ollama for a final summary.")
@@ -434,8 +490,10 @@ async def main():
                 policy = ToolPolicy()
                 policy.classify_annotated(listed.tools)
                 policy.classify_url_tools(listed.tools)
+                policy.classify_browser_tools(listed.tools)
                 policy.require_burp_scope = True
                 policy.burp_scope = BurpScope.discover(listed.tools, tool_map)
+                policy.burp_enforces_scope = BurpScope.server_enforces_scope(listed.tools)
                 if policy.burp_scope is not None:
                     policy.set_rule(policy.burp_scope.tool_name, "read")
                 journal = AuditJournal(args.audit_file)
@@ -454,7 +512,17 @@ async def main():
                 print("Burp setup: scope " + (readiness["scope_source"] or "unavailable via MCP")
                       + f"; {len(readiness['send_tools'])} sending tools auto-classified"
                       + f"; {len(readiness['manual_tools'])} tools need review. Type /setup for details.")
-                messages = [{"role": "system", "content": SYSTEM_PROMPT
+                browser_note = ""
+                if (policy.rules.get("browser") == "browser" and
+                        "browser_dom_invader_read" in tool_map):
+                    browser_note = ("\nFor DOM Invader, first call browser with "
+                                    "{\"action\":\"start\",\"url\":\"<authorized in-scope URL>\"} "
+                                    "to create this MCP session's agent tab. Then call "
+                                    "browser_dom_invader_read with command tasks.list. "
+                                    "The first DOM Invader call starts instrumentation; "
+                                    "navigate or reload afterward before reading findings. "
+                                    "An ordinary open Burp browser window is not this session's tab.")
+                messages = [{"role": "system", "content": SYSTEM_PROMPT + browser_note
                              + "\nPrior local audit summary: " + json.dumps(journal.summary())}]
                 use_pattern = None
                 results = ResultStore()
@@ -470,13 +538,16 @@ async def main():
                         for tool in tools:
                             print(tool["function"]["name"])
                         continue
+                    if prompt == "/browser-tools":
+                        print(json.dumps(browser_session_tools(tools), indent=2))
+                        continue
                     if prompt == "/setup":
                         readiness = policy.readiness(tool_map)
                         print(json.dumps(readiness, indent=2))
                         if not readiness["scope_ready"]:
-                            print("Configure scope once in Burp Suite. If Burp MCP exposes a "
-                                  "read-only URL scope tool, map it with /scope-map; "
-                                  "otherwise active requests remain blocked.")
+                            print("Configure scope once in Burp Suite. This MCP connection "
+                                  "advertises neither a scope checker nor server-side "
+                                  "scope enforcement; active requests remain blocked.")
                         continue
                     if prompt == "/audit":
                         print(json.dumps(journal.summary(), indent=2))
@@ -773,8 +844,8 @@ async def main():
                             print("Review failed: " + str(exc))
                         continue
                     if prompt == "/scope":
-                        print("Burp scope tool: " + (policy.burp_scope.tool_name
-                              if policy.burp_scope else "not mapped; use /scope-map TOOL URL_ARG RESULT_PATH"))
+                        print("Scope source: " + (policy.readiness(tool_map)["scope_source"]
+                              or "not available through this MCP connection"))
                         continue
                     if prompt.startswith("/scope-map "):
                         try:
