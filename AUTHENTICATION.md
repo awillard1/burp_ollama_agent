@@ -6,6 +6,11 @@ replay will use the intended account. This client therefore requires an
 operator-selected session profile and a fresh authentication probe before each
 authenticated send.
 
+The preferred setup is now `/session-guide HISTORY_ID` with a validated
+[Burp adapter](BURP_ADAPTER.md). It compares live signed-in and signed-out
+responses and binds the selected account in memory. The file-based procedure
+below remains available when a direct adapter mapping is not yet configured.
+
 ## Establish the profile after signing in
 
 1. Sign in through Burp to the authorized target. In Burp project scope, keep
