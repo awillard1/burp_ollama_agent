@@ -31,9 +31,25 @@ class AgentCoreTests(unittest.TestCase):
                              {"role": "tool", "content": json.dumps({"result_id": i + 1,
                                                                         "text": "x" * 500})}])
         compact = budget_history(messages, 250)
+        self.assertEqual([i for i, item in enumerate(compact)
+                          if item["role"] == "system"], [0])
         self.assertEqual(compact[-3]["role"], "user")
         self.assertEqual(compact[-1]["role"], "tool")
-        self.assertIn("Past Burp result IDs", compact[1]["content"])
+        self.assertIn("Past Burp result IDs", compact[0]["content"])
+        again = budget_history(compact + [
+            {"role": "user", "content": "new task"},
+            {"role": "assistant", "content": "done"}], 250)
+        self.assertEqual([i for i, item in enumerate(again)
+                          if item["role"] == "system"], [0])
+        self.assertEqual(again[0]["content"].count("Earlier turns were compacted."), 1)
+
+    def test_budget_repairs_legacy_second_system_message(self):
+        messages = [{"role": "system", "content": "rules"},
+                    {"role": "system", "content": "Earlier turns were compacted. Past Burp result IDs: 17"},
+                    {"role": "user", "content": "continue"}]
+        compact = budget_history(messages, 6000)
+        self.assertEqual([item["role"] for item in compact], ["system", "user"])
+        self.assertIn("17", compact[0]["content"])
 
     def test_search_can_pin_tools_needed_after_a_result(self):
         tools = [tool("list_proxy_history"), tool("send_to_repeater"),
