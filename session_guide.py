@@ -42,17 +42,28 @@ async def guide_session(adapter, session, history_id, policy, timeout,
                                           timeout, policy, auth_discovery=True)
     signed_out = adapter.response(signed_out_result)
     signed_in = adapter.response(signed_in_result)
+    signed_in_status_path, signed_in_body_path = adapter.response_paths(
+        signed_in_result.structured_content)
     show("Selected history ID: " + record.history_id)
     show("Signed-in status: %s; signed-out status: %s" % (
         signed_in["status"], signed_out["status"]))
     show("Signed-in response preview: " + redact(signed_in["body"][:1000]))
     show("Signed-out response preview: " + redact(signed_out["body"][:1000]))
-    show("Candidate identity fragments: " + ", ".join(marker_suggestions(
-        signed_in["body"], signed_out["body"])))
-    positive = ask("Exact marker for the intended user or role: ").strip()
+    positive_options = marker_suggestions(signed_in["body"], signed_out["body"])
+    show("Candidate identity markers: " + ", ".join(
+        f"{index}. {value}" for index, value in enumerate(positive_options, 1)))
+    positive = ask("Identity marker (number or exact text): ").strip()
+    if positive.isdigit() and 1 <= int(positive) <= len(positive_options):
+        positive = positive_options[int(positive) - 1]
     if not positive or positive not in signed_in["body"] or positive in signed_out["body"]:
         raise AuthError("Identity marker must occur only in signed-in response")
-    negative = ask("Signed-out marker (blank if status alone distinguishes it): ").strip()
+    negative_options = marker_suggestions(signed_out["body"], signed_in["body"])
+    if signed_out["status"] == signed_in["status"]:
+        show("Candidate signed-out markers: " + ", ".join(
+            f"{index}. {value}" for index, value in enumerate(negative_options, 1)))
+    negative = ask("Signed-out marker (number or exact text; blank if status differs): ").strip()
+    if negative.isdigit() and 1 <= int(negative) <= len(negative_options):
+        negative = negative_options[int(negative) - 1]
     if negative and (negative not in signed_out["body"] or negative in signed_in["body"]):
         raise AuthError("Signed-out marker must occur only in signed-out response")
     if not negative and signed_out["status"] == signed_in["status"]:
@@ -63,8 +74,8 @@ async def guide_session(adapter, session, history_id, policy, timeout,
         "probe_args": adapter.send_arguments(record.url, record.raw_request),
         "url_field": adapter.config["send_url_argument"],
         "request_field": adapter.config["send_request_argument"],
-        "probe_response_path": adapter.config["send_body_path"],
-        "probe_status_path": adapter.config["send_status_path"],
+        "probe_response_path": signed_in_body_path,
+        "probe_status_path": signed_in_status_path,
         "expected_status": signed_in["status"],
         "expected_marker": positive,
         "denied_marker": negative,
