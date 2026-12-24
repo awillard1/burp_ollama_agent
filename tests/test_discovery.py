@@ -16,8 +16,8 @@ import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from agent_core import normalized_origin
 from burp_adapter import BurpAdapter
+from burp_scope import BurpScope
 from callback_server import make_handler
 from discovery_engine import compare_roles, paired_query_check, run_workflow
 from discovery_store import DiscoveryStore, route_shape
@@ -69,6 +69,20 @@ class CoverageAndCallbackTests(unittest.TestCase):
 
 
 class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scope_result_must_be_boolean(self):
+        from types import SimpleNamespace
+
+        class Session:
+            async def call_tool(self, *_args, **_kwargs):
+                return SimpleNamespace(is_error=False,
+                                       structured_content={"in_scope": "true"})
+
+        checker = BurpScope("is_in_scope", "url", "in_scope", {
+            "is_in_scope": {"parameters": {"type": "object", "properties": {
+                "url": {"type": "string"}}, "required": ["url"]}}})
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            await checker.check(Session(), "http://127.0.0.1/lab/me", 5)
+
     async def test_roles_pairs_and_workflow(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -98,11 +112,31 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                     policy = ToolPolicy()
                     policy.classify_annotated(listed.tools)
                     policy.set_rule("send_request", "send")
-                    policy.allowed_origins.add(normalized_origin(url))
+                    policy.require_burp_scope = True
+                    policy.burp_scope = BurpScope.discover(listed.tools, tool_map)
+                    self.assertIsNotNone(policy.burp_scope)
+                    with self.assertRaisesRegex(ValueError, "outside Burp Suite"):
+                        await policy.assert_url(session,
+                            f"http://127.0.0.1:{port}/lab/blocked", 5)
+                    with self.assertRaisesRegex(ValueError, "live Burp scope"):
+                        policy.check("send_request", {
+                            "url": f"http://127.0.0.1:{port}/lab/me",
+                            "raw_request": f"GET /lab/me HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"})
+                    blocked_raw = (f"GET /lab/blocked HTTP/1.1\r\n"
+                                   f"Host: 127.0.0.1:{port}\r\n\r\n")
+                    with self.assertRaisesRegex(ValueError, "outside Burp Suite"):
+                        await adapter.send(session, f"http://127.0.0.1:{port}/lab/blocked",
+                                           blocked_raw, 5, policy)
+                    checker = policy.burp_scope
+                    policy.burp_scope = None
+                    with self.assertRaisesRegex(ValueError, "no mapped scope"):
+                        await adapter.send(session, f"http://127.0.0.1:{port}/lab/blocked",
+                                           blocked_raw, 5, policy)
+                    policy.burp_scope = checker
                     with tempfile.TemporaryDirectory() as directory:
                         store = DiscoveryStore(Path(directory) / "discovery.sqlite3")
                         evidence = EvidenceStore(Path(directory) / "evidence")
-                        records = await adapter.list_history(session, 5, policy.allowed_origins)
+                        records = await adapter.list_history(session, 5, policy)
                         store.add_history(records)
                         self.assertEqual(len(records), 5)
                         self.assertEqual(store.report()["surfaces"], 4)
@@ -115,7 +149,7 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                             adapter, session, "history-2", policy, 5,
                             ask=lambda _: next(beta_answers), show=lambda _: None)
                         record = await adapter.history(session, "history-1", 5,
-                                                       policy.allowed_origins)
+                                                       policy)
                         matrix = await compare_roles(adapter, session, record,
                             {"alpha": alpha, "beta": beta}, policy, 5, evidence, store)
                         self.assertTrue(matrix["cross_role_difference"])
@@ -125,7 +159,7 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotEqual(matrix["roles"]["alpha"]["body_sha256"],
                                             matrix["roles"]["beta"]["body_sha256"])
                         record = await adapter.history(session, "history-3", 5,
-                                                       policy.allowed_origins)
+                                                       policy)
                         record = __import__("dataclasses").replace(
                             record, raw_request=without_credentials(record.raw_request))
                         paired = await paired_query_check(adapter, session, record, alpha,
