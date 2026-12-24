@@ -2,8 +2,9 @@
 
 These commands build an inventory of testable HTTP surfaces and run bounded,
 reviewable checks through the configured Burp MCP adapter. Configure Burp Suite
-project scope, map its scope membership tool if needed (see the README),
-classify the adapter send tool as `send`, and load the adapter before sending.
+project scope, check `/setup`, and load the adapter before discovery commands.
+The adapter classifies its send tool automatically; unusual Burp scope tools
+can be mapped once as described in the README.
 The agent checks each URL against Burp scope, including path exclusions.
 
 ## Coverage
