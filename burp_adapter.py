@@ -82,7 +82,8 @@ class BurpAdapter:
     def _record(self, item, allowed_origins):
         config = self.config
         url = get_path(item, config["history_url_path"])
-        if normalized_origin(url) not in allowed_origins:
+        if (not hasattr(allowed_origins, "assert_url") and
+                normalized_origin(url) not in allowed_origins):
             raise ScopeError("History request is outside allowed origins")
         raw = get_path(item, config["history_request_path"])
         if not isinstance(raw, str) or not raw:
@@ -94,6 +95,9 @@ class BurpAdapter:
                              str(get_path(item, body_path)) if body_path else None)
 
     async def list_history(self, session, timeout, allowed_origins, limit=500):
+        if (getattr(allowed_origins, "require_burp_scope", False) and
+                allowed_origins.burp_scope is None):
+            raise ScopeError("Burp MCP has no mapped scope membership tool; use /scope-map")
         config = self.config
         name = config["history_tool"]
         args = dict(config.get("history_arguments", {}))
@@ -110,9 +114,15 @@ class BurpAdapter:
         records = []
         for item in items[:limit]:
             try:
-                records.append(self._record(item, allowed_origins))
-            except ScopeError:
-                continue
+                record = self._record(item, allowed_origins)
+                if hasattr(allowed_origins, "assert_url"):
+                    await allowed_origins.assert_url(session, record.url, timeout)
+                records.append(record)
+            except ScopeError as exc:
+                if str(exc) in {"URL is outside Burp Suite project scope",
+                                "History request is outside allowed origins"}:
+                    continue
+                raise
         return records
 
     async def history(self, session, history_id, timeout, allowed_origins):
@@ -132,7 +142,10 @@ class BurpAdapter:
                       if str(get_path(item, config["history_id_path"])) == str(history_id)), None)
         if match is None:
             raise ValueError("History ID was not found")
-        return self._record(match, allowed_origins)
+        record = self._record(match, allowed_origins)
+        if hasattr(allowed_origins, "assert_url"):
+            await allowed_origins.assert_url(session, record.url, timeout)
+        return record
 
     async def send(self, session, url, raw_request, timeout, policy,
                    auth_profile=None, auth_discovery=False,
@@ -141,8 +154,8 @@ class BurpAdapter:
         args = self.send_arguments(url, raw_request, session_handling)
         if auth_profile is not None:
             args = auth_profile.prepare_outbound(args)
-        origin = policy.check(name, args, auth_profile,
-                              auth_discovery=auth_discovery)
+        origin = await policy.authorize(session, timeout, name, args, auth_profile,
+                                        auth_discovery=auth_discovery)
         if origin is None:
             raise ValueError("Adapter send tool is not classified as sending")
         if auth_profile is not None:
@@ -150,8 +163,9 @@ class BurpAdapter:
                 raise ValueError("Authentication probe must use the mapped send tool")
             validate(auth_profile.probe_args,
                      self.tool_map[name]["parameters"])
-            policy.check(name, auth_profile.probe_args, auth_profile)
-            await auth_profile.verify(session, timeout)
+            await policy.authorize(session, timeout, name, auth_profile.probe_args,
+                                   auth_profile)
+            await auth_profile.verify(session, timeout, policy)
         result = await session.call_tool(name, arguments=args,
                                          read_timeout_seconds=timeout)
         if getattr(result, "is_error", False) or result.structured_content is None:
@@ -253,7 +267,7 @@ async def replay_bound(adapter, session, record, profile, policy, timeout):
         except ValueError:
             warnings.append("Effective outbound credentials could not be verified")
     try:
-        await profile.verify(session, timeout)
+        await profile.verify(session, timeout, policy)
     except ValueError as exc:
         warnings.append("Post-send identity probe failed: " + str(exc))
     return result, response, warnings
