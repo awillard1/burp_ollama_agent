@@ -96,8 +96,9 @@ class BurpAdapter:
 
     async def list_history(self, session, timeout, allowed_origins, limit=500):
         if (getattr(allowed_origins, "require_burp_scope", False) and
-                allowed_origins.burp_scope is None):
-            raise ScopeError("Burp MCP has no mapped scope membership tool; use /scope-map")
+                allowed_origins.burp_scope is None and
+                not allowed_origins.burp_enforces_scope):
+            raise ScopeError("Burp MCP exposes neither a scope checker nor verified scope enforcement")
         config = self.config
         name = config["history_tool"]
         args = dict(config.get("history_arguments", {}))
@@ -170,6 +171,9 @@ class BurpAdapter:
                                          read_timeout_seconds=timeout)
         if getattr(result, "is_error", False) or result.structured_content is None:
             raise ValueError("Burp send tool did not return structured data")
+        if isinstance(result.structured_content, dict) and result.structured_content.get("error"):
+            raise ScopeError("Burp send tool rejected request: " +
+                             str(result.structured_content["error"])[:250])
         return result
 
     def response(self, result):
