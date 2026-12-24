@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -86,8 +87,14 @@ class DiscoveryStore:
                     observed_at TEXT, event_sha256 TEXT);
             """)
 
+    @contextmanager
     def _connect(self):
-        return sqlite3.connect(self.path)
+        db = sqlite3.connect(self.path)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
     @staticmethod
     def surface_key(origin, path, method, parameter, role):
