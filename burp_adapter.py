@@ -4,6 +4,7 @@ The adapter never assumes a particular Burp tool name. Operators map the
 history and request tools exposed by their Burp version once per installation.
 """
 
+import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,83 @@ def get_path(value, dotted):
         else:
             raise ValueError("Adapter response path does not exist: " + dotted)
     return value
+
+
+def _history_fields(value):
+    """Find one conventional history list without retaining its request data."""
+    matches = []
+
+    def walk(item, prefix="", depth=0):
+        if depth > 2 or not isinstance(item, dict):
+            return
+        for key, child in item.items():
+            path = prefix + "." + key if prefix else key
+            if isinstance(child, dict):
+                walk(child, path, depth + 1)
+            if not isinstance(child, list) or not child or not isinstance(child[0], dict):
+                continue
+            row = child[0]
+            ids = [name for name in ("id", "request_id", "history_id") if name in row]
+            urls = [name for name in ("url", "request_url")
+                    if isinstance(row.get(name), str)]
+            raws = [name for name in ("raw_request", "request")
+                    if isinstance(row.get(name), str) and
+                    row[name].split(" ", 1)[0].upper() in
+                    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}]
+            if len(ids) == len(urls) == len(raws) == 1:
+                try:
+                    normalized_origin(row[urls[0]])
+                except ValueError:
+                    continue
+                matches.append((path, ids[0], urls[0], raws[0]))
+    walk(value)
+    return matches[0] if len(matches) == 1 else None
+
+
+async def auto_discover_adapter(session, mcp_tools, tool_map, policy, timeout=8):
+    """Bind only an unambiguous, passive history tool and explicit HTTP sender.
+
+    No target request is sent. History response data is inspected in memory and
+    discarded; only tool and field names remain in the adapter.
+    """
+    history = []
+    send = []
+    for tool in mcp_tools:
+        name = tool.name
+        schema = getattr(tool, "input_schema", None) or {}
+        fields = schema.get("properties", {})
+        required = set(schema.get("required", []))
+        if (getattr(getattr(tool, "annotations", None), "read_only_hint", False) is True
+                and not required and not name.lower().startswith("browser_")
+                and "history" in name.lower()):
+            history.append(name)
+        url_fields = [key for key in ("url", "target_url", "request_url")
+                      if fields.get(key, {}).get("type") == "string" and key in required]
+        raw_fields = [key for key in ("raw_request", "request")
+                      if fields.get(key, {}).get("type") == "string" and key in required]
+        if (policy.rules.get(name) == "send" and len(url_fields) == len(raw_fields) == 1
+                and required == {url_fields[0], raw_fields[0]}):
+            send.append((name, url_fields[0], raw_fields[0]))
+    if len(history) != 1 or len(send) != 1:
+        return None, "Need one read-only history list and one explicit URL/raw-request sender"
+    try:
+        result = await asyncio.wait_for(session.call_tool(
+            history[0], arguments={}, read_timeout_seconds=timeout), timeout + 2)
+        if getattr(result, "is_error", False):
+            return None, "Burp history read failed"
+        paths = _history_fields(getattr(result, "structured_content", None))
+        if paths is None:
+            return None, "History result is empty or its ID, URL and request fields are ambiguous"
+        items_path, id_path, url_path, raw_path = paths
+        config = {"history_tool": history[0], "history_arguments": {},
+                  "history_items_path": items_path, "history_id_path": id_path,
+                  "history_url_path": url_path, "history_request_path": raw_path,
+                  "send_tool": send[0][0], "send_url_argument": send[0][1],
+                  "send_request_argument": send[0][2], "send_status_path": "auto",
+                  "send_body_path": "auto", "effective_request_path": "auto"}
+        return BurpAdapter(config, tool_map), "Mapped from Burp schemas and passive history"
+    except (ValueError, KeyError, asyncio.TimeoutError):
+        return None, "Could not infer a unique adapter from Burp history"
 
 
 @dataclass(frozen=True)
@@ -178,13 +256,40 @@ class BurpAdapter:
 
     def response(self, result):
         value = result.structured_content
+        status_path, body_path = self.response_paths(value)
         return {
-            "status": int(get_path(value, self.config["send_status_path"])),
-            "body": str(get_path(value, self.config["send_body_path"])),
+            "status": int(get_path(value, status_path)),
+            "body": str(get_path(value, body_path)),
         }
+
+    def response_paths(self, value):
+        if self.config["send_status_path"] != "auto":
+            return self.config["send_status_path"], self.config["send_body_path"]
+        if not isinstance(value, dict):
+            raise ValueError("Burp send result has no structured response")
+        matches = []
+        for prefix, item in (("response", value.get("response")), ("", value)):
+            if not isinstance(item, dict):
+                continue
+            statuses = [key for key in ("status", "status_code", "statusCode")
+                        if isinstance(item.get(key), int) and 100 <= item[key] <= 599]
+            bodies = [key for key in ("body", "response_body", "text")
+                      if isinstance(item.get(key), str)]
+            if len(statuses) == len(bodies) == 1:
+                matches.append((prefix + "." + statuses[0] if prefix else statuses[0],
+                                prefix + "." + bodies[0] if prefix else bodies[0]))
+        if len(matches) != 1:
+            raise ValueError("Cannot identify one status/body pair in Burp's send result; "
+                             "use /adapter-setup for this schema")
+        return matches[0]
 
     def effective_request(self, result):
         path = self.config.get("effective_request_path")
+        if path == "auto":
+            value = result.structured_content
+            candidates = [key for key in ("effective_request", "sent_request")
+                          if isinstance(value, dict) and isinstance(value.get(key), str)]
+            path = candidates[0] if len(candidates) == 1 else None
         if not path:
             return None
         try:
