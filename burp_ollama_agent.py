@@ -614,6 +614,46 @@ async def main():
                         except Exception as exc:
                             print("Role comparison failed: " + str(exc))
                         continue
+                    if prompt.startswith("/access-check "):
+                        try:
+                            if not adapter or len(roles) < 2:
+                                raise ValueError("Load an adapter and bind at least two roles")
+                            source = Path(prompt[len("/access-check "):].strip())
+                            if source.stat().st_size > 16384:
+                                raise ValueError("Access assertion file exceeds 16 KiB")
+                            definition = json.loads(source.read_text(encoding="utf-8"))
+                            record = await adapter.history(session, str(definition["history_id"]),
+                                                           args.burp_timeout, policy)
+                            result = await compare_roles(adapter, session, record, roles,
+                                policy, args.burp_timeout, evidence_store, discovery_store,
+                                {key: definition[key] for key in (
+                                    "owner_role", "other_role", "protected_marker")})
+                            print(json.dumps(result, indent=2))
+                        except Exception as exc:
+                            print("Access check failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/finding-check "):
+                        try:
+                            if not adapter or not auth_profile:
+                                raise ValueError("Load an adapter and bind a session first")
+                            source = Path(prompt[len("/finding-check "):].strip())
+                            if source.stat().st_size > 16384:
+                                raise ValueError("Finding assertion file exceeds 16 KiB")
+                            definition = json.loads(source.read_text(encoding="utf-8"))
+                            record = await adapter.history(session, str(definition["history_id"]),
+                                                           args.burp_timeout, policy)
+                            record = replace(record,
+                                raw_request=without_credentials(record.raw_request))
+                            result = await paired_query_check(adapter, session, record,
+                                auth_profile, policy, args.burp_timeout,
+                                definition["parameter"], evidence_store, discovery_store,
+                                active_role, control_value=definition["control_value"],
+                                probe_value=definition["probe_value"],
+                                assertion=definition["assertion"])
+                            print(json.dumps(result, indent=2))
+                        except Exception as exc:
+                            print("Finding check failed: " + str(exc))
+                        continue
                     if prompt.startswith("/paired-query ") or prompt.startswith("/paired-callback "):
                         try:
                             parts = shlex.split(prompt)
