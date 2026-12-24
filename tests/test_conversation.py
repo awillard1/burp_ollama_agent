@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from agent_core import ResultStore, normalized_origin
 from burp_ollama_agent import converse
+from evidence import EvidenceStore
 from workflow import AuditJournal, ToolPolicy
 
 
@@ -90,13 +91,16 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         journal = AuditJournal(temp.name + "/audit.jsonl")
+        evidence = EvidenceStore(temp.name + "/evidence")
         messages = [{"role": "system", "content": "rules"},
                     {"role": "user", "content": "record finding"}]
         with contextlib.redirect_stdout(io.StringIO()):
             await converse(Session(), FindingOllama(), "test", messages, [],
                            None, 8, 3, 10, 10, None, results,
-                           ToolPolicy(), None, journal)
+                           ToolPolicy(), None, journal,
+                           evidence_store=evidence)
         self.assertEqual(journal.summary()["findings"], 1)
+        self.assertEqual(len(list(evidence.root.glob("*.json"))), 1)
 
 
 if __name__ == "__main__":
