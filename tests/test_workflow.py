@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from agent_core import normalized_origin
 from burp_ollama_agent import result_text
+from burp_scope import BurpScope
 from workflow import AuditJournal, AuthProfile, ToolPolicy, redact, redact_data
 
 
@@ -134,6 +135,81 @@ class AuthProbeTests(unittest.IsolatedAsyncioTestCase):
         signed_out = SimpleNamespace(structured_content={
             "response": {"status": 401, "body": "please sign in"}})
         self.assertIn("Authentication lost", profile().assess_active_response(signed_out))
+
+
+class BrowserPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dom_invader_read_classification_excludes_active_commands(self):
+        tool = SimpleNamespace(name="browser_dom_invader_read",
+            input_schema={"type": "object", "properties": {
+                "command": {"type": "string", "enum": [
+                    "tasks.list", "tasks.get", "tabs.status", "findings.list",
+                    "findings.exploit"]}}, "required": ["command"]})
+        policy = ToolPolicy()
+        policy.classify_browser_tools([tool])
+        self.assertEqual(policy.rules[tool.name], "read")
+        self.assertIsNone(policy.check(tool.name, {"command": "tasks.list"}))
+        with self.assertRaises(ValueError):
+            policy.check(tool.name, {"command": "findings.exploit"})
+
+    async def test_scope_management_schema_uses_burp_server_checks(self):
+        scope_tool = SimpleNamespace(name="scope", description=(
+            "Burp's target scope: adds URL prefixes to it and removes them. "
+            "Any request matching one of these prefixes will be treated as in scope. "
+            "Other tools reject any URL that is not yet in scope."),
+            input_schema={"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["add", "remove"]},
+                "urls": {"type": "array", "items": {"type": "string"}}},
+                "required": ["action"]})
+        self.assertTrue(BurpScope.server_enforces_scope([scope_tool]))
+        policy = ToolPolicy()
+        policy.require_burp_scope = True
+        policy.burp_enforces_scope = BurpScope.server_enforces_scope([scope_tool])
+        policy.set_rule("send_request", "send")
+        await policy.authorize(None, 5, "send_request", {
+            "url": "https://lab.example/page"})
+        self.assertEqual(policy.readiness(["send_request"])["scope_source"],
+                         "Burp server enforcement")
+        policy.burp_enforces_scope = False
+        with self.assertRaises(ValueError):
+            await policy.authorize(None, 5, "send_request", {
+                "url": "https://lab.example/page"})
+
+    async def test_browser_start_uses_burp_scope_and_read_actions_use_session(self):
+        schema = {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["start", "navigate", "inspect",
+                "interact", "script", "read_probe", "capture", "close", "show", "allow_origin"]},
+            "url": {"type": "string"}, "urls": {"type": "array"},
+            "reason": {"type": "string"}}, "required": ["action"]}
+        tool = SimpleNamespace(name="browser", input_schema=schema, annotations=None)
+        policy = ToolPolicy()
+        policy.classify_browser_tools([tool])
+        self.assertEqual(policy.rules["browser"], "browser")
+        checked = []
+
+        class Scope:
+            tool_name = "scope"
+
+            async def check(self, _session, url, _timeout):
+                checked.append(url)
+
+        policy.require_burp_scope = True
+        policy.burp_scope = Scope()
+        origin = await policy.authorize(None, 5, "browser", {
+            "action": "start", "url": "https://lab.example/page"})
+        self.assertEqual(origin, normalized_origin("https://lab.example/page"))
+        self.assertEqual(checked, ["https://lab.example/page"])
+        self.assertIsNone(await policy.authorize(None, 5, "browser", {"action": "inspect"}))
+        self.assertEqual(len(checked), 1)
+        with self.assertRaises(ValueError):
+            await policy.authorize(None, 5, "browser", {"action": "start"})
+        self.assertIsNone(await policy.authorize(None, 5, "browser", {
+            "action": "allow_origin", "urls": ["https://login.example"],
+            "reason": "SSO login"}))
+        policy.burp_scope = None
+        policy.burp_enforces_scope = True
+        self.assertEqual(await policy.authorize(None, 5, "browser", {
+            "action": "start", "url": "https://lab.example/page"}),
+            normalized_origin("https://lab.example/page"))
 
 
 if __name__ == "__main__":
