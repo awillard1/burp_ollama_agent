@@ -48,6 +48,27 @@ class Session:
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_compacted_chat_has_system_only_first(self):
+        class StrictOllama:
+            async def chat(self, **kwargs):
+                roles = [item["role"] for item in kwargs["messages"]]
+                if any(role == "system" for role in roles[1:]):
+                    raise RuntimeError("System message must be at the beginning")
+                return SimpleNamespace(message=Message("Done."))
+
+        messages = [{"role": "system", "content": "rules"}]
+        for index in range(5):
+            messages.extend([{"role": "user", "content": "task " + str(index) + "x" * 1100},
+                             {"role": "assistant", "content": "reply"}])
+        with tempfile.TemporaryDirectory() as directory:
+            journal = AuditJournal(directory + "/audit.jsonl")
+            with contextlib.redirect_stdout(io.StringIO()):
+                await converse(Session(), StrictOllama(), "test", messages, [],
+                               None, 8, 1, 10, 10, 2048, ResultStore(),
+                               ToolPolicy(), None, journal)
+        self.assertEqual([i for i, item in enumerate(messages)
+                          if item["role"] == "system"], [0])
+
     async def test_discovers_tool_then_preserves_retrievable_result(self):
         ollama = Ollama()
         session = Session()
