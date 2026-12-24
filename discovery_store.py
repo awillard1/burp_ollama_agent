@@ -29,6 +29,10 @@ def route_shape(path):
     return "/".join(parts) or "/"
 
 
+def js_routes(javascript):
+    return set(re.findall(r"['\"](/(?:api/)?[A-Za-z0-9_./{}-]{2,})['\"]", javascript))
+
+
 def _body_parameters(raw):
     _, _, body = raw.partition("\r\n\r\n")
     if not body:
@@ -142,9 +146,11 @@ class DiscoveryStore:
                 }))
         return keys
 
-    def add_js_routes(self, javascript, origin, role="unknown"):
+    def add_js_routes(self, javascript, origin, role="unknown", allowed_routes=None):
         normalized = normalized_origin(origin)
-        routes = set(re.findall(r"['\"](/(?:api/)?[A-Za-z0-9_./{}-]{2,})['\"]", javascript))
+        routes = js_routes(javascript)
+        if allowed_routes is not None:
+            routes &= set(allowed_routes)
         return [key for route in sorted(routes)
                 for key in self.add_surface({
                     "origin": normalized, "path": route_shape(route),
