@@ -1,5 +1,7 @@
 """Read a per-URL scope decision from Burp's MCP tools."""
 
+import re
+
 from jsonschema import validate
 
 from burp_adapter import get_path
@@ -29,20 +31,39 @@ class BurpScope:
     def discover(cls, tools, tool_map):
         candidates = []
         for tool in tools:
-            name = tool.name.lower().replace("-", "_")
-            if name not in {"is_in_scope", "is_url_in_scope", "check_scope"}:
+            name = re.sub(r"[^a-z]", "", tool.name.lower())
+            if not name.endswith(("isinscope", "isurlinscope", "checkscope",
+                                  "checkurlscope", "urlinscope")):
                 continue
-            if getattr(getattr(tool, "annotations", None), "read_only_hint", False) is not True:
+            if getattr(getattr(tool, "annotations", None), "read_only_hint", None) is False:
                 continue
             properties = (tool.input_schema or {}).get("properties", {})
-            url_arg = next((key for key in ("url", "request_url", "target_url")
-                            if properties.get(key, {}).get("type") == "string"), None)
+            url_arg = next((key for key, definition in properties.items()
+                            if key.lower() in {"url", "request_url", "target_url"}
+                            and definition.get("type") == "string"), None)
             if url_arg:
                 try:
-                    candidates.append(cls(tool.name, url_arg, "in_scope", tool_map))
+                    candidates.append(cls(tool.name, url_arg, "auto", tool_map))
                 except ValueError:
                     pass
         return candidates[0] if len(candidates) == 1 else None
+
+    @staticmethod
+    def _automatic_result(value):
+        matches = []
+        def walk(item, depth=0):
+            if depth > 3 or not isinstance(item, dict):
+                return
+            for key, child in item.items():
+                normalized = re.sub(r"[^a-z]", "", key.lower())
+                if normalized in {"inscope", "isinscope", "isurlinscope", "urlinscope"} and type(child) is bool:
+                    matches.append(child)
+                elif isinstance(child, dict):
+                    walk(child, depth + 1)
+        walk(value)
+        if len(matches) != 1:
+            raise ScopeError("Burp scope result has no unambiguous boolean; use /scope-map")
+        return matches[0]
 
     async def check(self, session, url, timeout):
         arguments = {self.url_argument: url}
@@ -51,10 +72,13 @@ class BurpScope:
                                          read_timeout_seconds=timeout)
         if getattr(result, "is_error", False) or result.structured_content is None:
             raise ScopeError("Burp scope check did not return structured data")
-        try:
-            allowed = get_path(result.structured_content, self.result_path)
-        except (KeyError, IndexError, ValueError) as exc:
-            raise ScopeError("Burp scope result path is unavailable") from exc
+        if self.result_path == "auto":
+            allowed = self._automatic_result(result.structured_content)
+        else:
+            try:
+                allowed = get_path(result.structured_content, self.result_path)
+            except (KeyError, IndexError, ValueError) as exc:
+                raise ScopeError("Burp scope result path is unavailable") from exc
         if type(allowed) is not bool:
             raise ScopeError("Burp scope result must be a boolean")
         if not allowed:
