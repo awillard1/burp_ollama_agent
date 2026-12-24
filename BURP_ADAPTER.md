@@ -36,7 +36,8 @@ mapping when Burp does not expose it.
 
 1. Authenticate through Burp and capture a harmless `GET` or `HEAD` identity
    request in Proxy history. Its URL should have no query string.
-2. In the agent, run `/scope https://approved.example`, `/adapter-load ...`,
+2. Configure Burp project scope. In the agent, run `/scope` to check the Burp
+   scope tool mapping, then `/adapter-load ...`,
    and `/session-guide HISTORY_ID`. The guide resolves the ID, sends a signed-out
    control and a signed-in probe, shows candidate identity fragments, and asks
    you to choose the intended user's marker. It keeps the credentials in
