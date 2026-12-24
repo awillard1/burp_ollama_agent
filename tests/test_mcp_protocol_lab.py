@@ -41,7 +41,7 @@ class MCPProtocolLabTests(unittest.IsolatedAsyncioTestCase):
                     await session.discover()
                     listed = await session.list_tools()
                     names = {tool.name for tool in listed.tools}
-                    self.assertEqual(names, {"get_history", "send_request"})
+                    self.assertEqual(names, {"get_history", "send_request", "is_in_scope"})
                     policy = ToolPolicy()
                     policy.classify_annotated(listed.tools)
                     self.assertEqual(policy.rules["get_history"], "read")
