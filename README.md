@@ -27,15 +27,18 @@ This local command-line agent connects an Ollama model to **Burp Suite's built-i
 4. Paste the Burp token at the hidden prompt. Then type a task, for example: `List the available Burp tools and tell me what you can do.` For authorized testing, name the target and ask for the request you want crafted or sent.
 
 Configure the approved target in **Burp Suite project scope**. The agent reads
-Burp's per-URL scope decision before each send and rejects excluded paths. `/scope`
-shows the mapped Burp scope tool. If Burp does not expose a recognizable
-`is_in_scope` tool, classify its read-only scope membership tool with
-`/tool-policy read NAME` and map it with
-`/scope-map NAME URL_ARGUMENT BOOLEAN_RESULT_PATH`. If Burp MCP exposes no
-such tool, active requests are blocked; the agent cannot safely infer scope
-from history or a local origin list. The client also requires explicit tool
-classification with `/tool-policy read|send NAME` unless Burp marks a tool
-read-only. Sending tools require a verifiable URL and a matching raw HTTP Host.
+Burp's per-URL scope decision before each send and rejects excluded paths.
+Scope is configured once in Burp, not separately for each tool. At startup,
+the agent detects a scope membership tool and classifies tools with a clear,
+required URL as sending; Burp's read-only annotations identify read tools.
+Type `/setup` to see what is ready and `/scope` to see the scope source.
+If Burp's scope tool has an unusual name or response shape, map it once with
+`/scope-map NAME URL_ARGUMENT BOOLEAN_RESULT_PATH`; use `/tool-policy read NAME`
+first if the tool is not classified read-only. If Burp MCP exposes no scope
+membership tool, active requests are blocked: history and a local origin list
+cannot prove Burp's path exclusions. Tools with opaque destinations or
+ambiguous schemas remain unclassified and can be reviewed with `/tool-policy`.
+Sending tools require a verifiable URL and a matching raw HTTP Host.
 Tools that send traffic using only stored IDs are blocked because their
 destination is opaque. For captured authenticated requests, follow
 [the session workflow](AUTHENTICATION.md); the client verifies a live probe
