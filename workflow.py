@@ -237,6 +237,7 @@ class ToolPolicy:
         self.rules = {}
         self.allowed_origins = set()
         self.burp_scope = None
+        self.burp_enforces_scope = False
         self.require_burp_scope = False
         self.url_fields = set(URL_FIELDS)
 
@@ -244,13 +245,23 @@ class ToolPolicy:
         normalized_origin(url)
         if self.require_burp_scope:
             if self.burp_scope is None:
-                raise ScopeError("Burp MCP has no mapped scope membership tool; use /scope-map")
-            await self.burp_scope.check(session, url, timeout)
+                if not self.burp_enforces_scope:
+                    raise ScopeError("Burp MCP exposes neither a scope checker nor verified scope enforcement")
+            else:
+                await self.burp_scope.check(session, url, timeout)
         elif normalized_origin(url) not in self.allowed_origins:
             raise ScopeError("URL is outside allowed origins")
 
     async def authorize(self, session, timeout, name, arguments,
                         auth_profile=None, auth_discovery=False):
+        if self.rules.get(name) == "browser":
+            action = arguments.get("action")
+            if action == "allow_origin":
+                # Burp performs its own explicit approval and scope update.
+                return self.check(name, arguments, auth_profile, auth_discovery,
+                                  scope_verified=self.require_burp_scope)
+            if action == "start" and not isinstance(arguments.get("url"), str):
+                raise ScopeError("Browser start needs an explicit in-scope URL")
         urls = self._urls(arguments)
         for url in urls:
             await self.assert_url(session, url, timeout)
@@ -309,13 +320,38 @@ class ToolPolicy:
             self.register_url_field(url_fields[0])
             self.rules[tool.name] = "send"
 
+    def classify_browser_tools(self, mcp_tools):
+        """Recognize Burp's command-routed browser with scoped start URLs."""
+        for tool in mcp_tools:
+            if tool.name == "browser_dom_invader_read" and tool.name not in self.rules:
+                schema = getattr(tool, "input_schema", None) or {}
+                properties = schema.get("properties", {})
+                commands = properties.get("command", {}).get("enum", [])
+                if ("command" in schema.get("required", []) and
+                        {"tasks.list", "tasks.get", "tabs.status", "findings.list"}
+                        <= set(commands)):
+                    self.rules[tool.name] = "read"
+                continue
+            if tool.name != "browser" or tool.name in self.rules:
+                continue
+            schema = getattr(tool, "input_schema", None) or {}
+            properties = schema.get("properties", {})
+            actions = properties.get("action", {}).get("enum", [])
+            if ("action" in schema.get("required", []) and
+                    {"start", "navigate", "inspect", "close"} <= set(actions) and
+                    properties.get("url", {}).get("type") == "string"):
+                self.rules[tool.name] = "browser"
+
     def readiness(self, tool_names):
         names = sorted(set(tool_names))
         return {
-            "scope_source": (self.burp_scope.tool_name if self.burp_scope else None),
-            "scope_ready": bool(self.burp_scope) if self.require_burp_scope else True,
+            "scope_source": (self.burp_scope.tool_name if self.burp_scope else
+                             "Burp server enforcement" if self.burp_enforces_scope else None),
+            "scope_ready": (bool(self.burp_scope or self.burp_enforces_scope)
+                            if self.require_burp_scope else True),
             "read_tools": sorted(name for name in names if self.rules.get(name) == "read"),
             "send_tools": sorted(name for name in names if self.rules.get(name) == "send"),
+            "browser_tools": sorted(name for name in names if self.rules.get(name) == "browser"),
             "manual_tools": sorted(name for name in names if name not in self.rules),
         }
 
@@ -327,7 +363,29 @@ class ToolPolicy:
         if self.require_burp_scope and not scope_verified:
             raise ScopeError("Use live Burp scope authorization before calling a tool")
         urls = self._urls(arguments)
+        if kind == "browser":
+            action = arguments.get("action")
+            allowed = {"start", "navigate", "allow_origin", "inspect", "interact",
+                       "script", "read_probe", "capture", "close", "show"}
+            if action not in allowed:
+                raise PolicyError("Unsupported Burp browser action")
+            if action == "start" and not urls:
+                raise ScopeError("Browser start needs an explicit in-scope URL")
+            if action == "navigate" and not (urls or arguments.get("html")):
+                raise ScopeError("Browser navigate needs a URL or HTML")
+            if action == "allow_origin" and (not isinstance(arguments.get("urls"), list)
+                    or not arguments["urls"] or not arguments.get("reason")):
+                raise PolicyError("Browser origin approval needs URLs and a reason")
+            if len(urls) > 1 and action != "allow_origin":
+                raise ScopeError("Browser action has ambiguous URLs")
+            return normalized_origin(urls[0]) if urls and action != "allow_origin" else None
         if kind == "read":
+            if name == "browser_dom_invader_read" and arguments.get("command") not in {
+                    "tasks.list", "tasks.get", "tabs.status", "findings.list",
+                    "findings.get", "findings.wait", "violations.list", "data.list",
+                    "data.get", "data.hits", "data.instrumented", "settings.get",
+                    "settings.schema"}:
+                raise PolicyError("DOM Invader command needs operator review before execution")
             if any(key in arguments for key in ("raw_request", "request")):
                 raise PolicyError("Read-classified tool cannot accept a raw request")
             if not scope_verified and urls and not {normalized_origin(url) for url in urls} <= self.allowed_origins:
