@@ -95,7 +95,14 @@ using the agent on a target.
 For an operator-driven benchmark against Burp itself, follow
 [Burp tool adapter](BURP_ADAPTER.md#benchmarks).
 
+## Ollama chat template error
+
+If Ollama reports `System message must be at the beginning`, update to the
+latest agent. Older conversation compaction inserted a second system message;
+the agent now keeps a single system message at the start of every model call.
+
 ## Connection refused on Windows
+
 
 If you see `All connection attempts failed` or `Cannot reach Burp MCP server`, the script could not connect to Burp's local port. Keep Burp Suite open and verify the **server address** in **Agents → Connect MCP agent → Other clients**. In PowerShell, test the port shown there (9877 in the earlier screenshot):
 
