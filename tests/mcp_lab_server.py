@@ -30,6 +30,15 @@ def get_history() -> dict:
     ]}
 
 
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=True)
+def is_in_scope(url: str) -> dict:
+    """Synthetic Burp project scope: only /lab/ routes except /lab/blocked."""
+    parsed = urlsplit(url)
+    return {"in_scope": parsed.hostname == "127.0.0.1" and
+            parsed.port == PORT and parsed.path.startswith("/lab/") and
+            parsed.path != "/lab/blocked"}
+
+
 @server.tool(structured_output=True)
 def send_request(url: str, raw_request: str) -> dict:
     parsed = urlsplit(url)
