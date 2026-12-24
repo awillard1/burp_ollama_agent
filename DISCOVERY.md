@@ -5,7 +5,9 @@ reviewable checks through the configured Burp MCP adapter. Configure Burp Suite
 project scope, check `/setup`, and load the adapter before discovery commands.
 The adapter classifies its send tool automatically; unusual Burp scope tools
 can be mapped once as described in the README.
-The agent checks each URL against Burp scope, including path exclusions.
+When Burp exposes a scope checker, the agent checks each URL against it.
+With Burp's add/remove scope tool, Burp itself rejects excluded paths at the
+target tools.
 
 ## Coverage
 
