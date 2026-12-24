@@ -2,7 +2,37 @@
 
 This local command-line agent connects an Ollama model to **Burp Suite's built-in Agents MCP server**. It discovers Burp tools, lets the model call them, and accepts natural-language prompts for Burp tasks. Burp Suite and Ollama must run on the same computer as this script unless you supply reachable URLs.
 
-## Setup
+## Quick start
+
+Install Ollama and pull a tool-capable model, then enable Burp's Agents MCP
+connection. Set the target in **Burp project scope**. Start this agent from the
+repository folder:
+
+```text
+Windows:       .\start.cmd
+macOS / Linux: sh start.sh
+```
+
+The launcher creates the Python environment and installs dependencies. The
+agent uses the only installed Ollama model automatically; if there are several,
+it asks which one to use. Paste the MCP token when prompted. If Burp shows a
+different MCP URL, pass `--burp-url URL` to the launcher. A numbered wizard
+then asks whether you want an agent browser, authenticated replay, or chat.
+For the browser it asks only for an in-scope URL and can initialize DOM Invader.
+For replay it shows suitable captured identity requests so you can choose one
+by number, then offers identity markers from the observed responses. Run
+`/wizard` again at any time, or pass `--no-wizard` to start in chat. Type
+`/setup` to see what Burp supplied and the next useful step. Browser tools work without an
+adapter. For authenticated replay, the agent tries to map a compatible history
+and request sender from their schemas and a passive history listing. Then use
+`/session-guide HISTORY_ID` for one harmless identity request. You choose the
+identity marker after the agent compares signed-in and signed-out responses.
+
+The agent never writes the MCP token or history credentials to a mapping file.
+It does not change Burp scope. If it cannot map a tool unambiguously, `/setup`
+reports the remaining gap; `/setup-details` shows all tool classifications.
+
+## Manual setup
 
 1. Install [Ollama](https://ollama.com/) and pull a model that supports tool calling: `ollama pull MODEL_TAG`.
 2. In Burp Suite, open **Agents → Connect MCP agent → Other clients**. Copy the server URL and token. The screenshot's URL is `http://127.0.0.1:9877/mcp`; check your Burp window in case it changes. Keep the token private.
@@ -48,8 +78,8 @@ destination is opaque. For captured authenticated requests, follow
 [the session workflow](AUTHENTICATION.md); the client verifies a live probe
 before each authenticated send.
 
-For a guided setup that avoids writing a credential profile, map the installed
-Burp tools as described in [Burp tool adapter](BURP_ADAPTER.md), then run
+For Burp versions whose schemas cannot be mapped automatically, map the tools
+as described in [Burp tool adapter](BURP_ADAPTER.md), then run
 `/session-guide HISTORY_ID`. The typed `replay_bound_history` model tool
 resolves the selected history request and saves a redacted evidence package.
 
