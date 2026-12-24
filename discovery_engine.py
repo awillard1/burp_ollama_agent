@@ -143,7 +143,7 @@ async def run_workflow(adapter, session, steps, profile, policy, timeout,
     output = []
     for step in steps:
         record = await adapter.history(session, str(step["history_id"]), timeout,
-                                       policy.allowed_origins)
+                                       policy)
         method = record.raw_request.split(None, 1)[0].upper()
         if method not in ("GET", "HEAD") and not allow_state_change:
             raise ValueError("State-changing methods need explicit allow_state_change")
