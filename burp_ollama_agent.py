@@ -8,15 +8,20 @@ import hashlib
 import json
 import os
 import socket
+import shlex
 import sys
+from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from jsonschema import ValidationError, validate
 
 from burp_adapter import BurpAdapter, configure_adapter, replay_bound
 from evidence import EvidenceStore
-from session_guide import guide_session
+from session_guide import guide_session, without_credentials
+from discovery_store import DiscoveryStore, surface_from_record
+from discovery_engine import compare_roles, paired_query_check, run_workflow
 
 from agent_core import (FINDING_TOOL, RESULT_TOOL, SEARCH_TOOL, ResultStore,
                         budget_history, normalized_origin, rank_tools)
@@ -401,10 +406,13 @@ async def main():
                 policy.classify_annotated(listed.tools)
                 journal = AuditJournal(args.audit_file)
                 evidence_store = EvidenceStore(".agent-data/evidence")
+                discovery_store = DiscoveryStore(".agent-data/discovery.sqlite3")
                 adapter = None
                 selected_history = None
                 signed_out_control = None
                 auth_profile = None
+                roles = {}
+                active_role = "selected"
                 print(f"Connected to Burp with MCP {session.protocol_version}. "
                       f"{len(tools)} tools available. Type /tools, /schema NAME, "
                       "/call NAME {json}, /use PATTERN, /quit, or a request.")
@@ -515,6 +523,145 @@ async def main():
                                                   "evidence_file": str(path)}, indent=2))
                             except Exception as exc:
                                 print("Replay failed: " + str(exc))
+                        continue
+                    if prompt == "/coverage-build":
+                        try:
+                            if not adapter:
+                                raise ValueError("Load an adapter first")
+                            records = await adapter.list_history(
+                                session, args.burp_timeout, policy.allowed_origins)
+                            keys = discovery_store.add_history(records, active_role)
+                            print(f"Indexed {len(records)} in-scope history requests into {len(set(keys))} surfaces.")
+                        except Exception as exc:
+                            print("Coverage import failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/coverage-openapi ") or prompt.startswith("/coverage-js "):
+                        try:
+                            parts = shlex.split(prompt)
+                            if len(parts) != 3:
+                                raise ValueError("Usage: /coverage-openapi|/coverage-js FILE ORIGIN")
+                            if normalized_origin(parts[2]) not in policy.allowed_origins:
+                                raise ScopeError("Source origin is outside allowed scope")
+                            source = Path(parts[1])
+                            if source.stat().st_size > 1024 * 1024:
+                                raise ValueError("Source file exceeds 1 MiB")
+                            value = source.read_text(encoding="utf-8")
+                            keys = (discovery_store.add_openapi(json.loads(value), parts[2], active_role)
+                                    if parts[0] == "/coverage-openapi" else
+                                    discovery_store.add_js_routes(value, parts[2], active_role))
+                            print(f"Indexed {len(set(keys))} surfaces from {source.name}.")
+                        except Exception as exc:
+                            print("Coverage source failed: " + str(exc))
+                        continue
+                    if prompt in ("/coverage", "/metrics"):
+                        print(json.dumps(discovery_store.report(), indent=2))
+                        continue
+                    if prompt.startswith("/role-bind "):
+                        try:
+                            parts = prompt.split(None, 2)
+                            if len(parts) != 3 or not parts[1].replace("_", "").isalnum():
+                                raise ValueError("Usage: /role-bind ROLE_LABEL HISTORY_ID")
+                            if not adapter:
+                                raise ValueError("Load an adapter first")
+                            if len(roles) >= 4 and parts[1] not in roles:
+                                raise ValueError("At most four roles may be bound")
+                            profile, record, control = await guide_session(
+                                adapter, session, parts[2], policy, args.burp_timeout)
+                            roles[parts[1]] = profile
+                            auth_profile, selected_history, signed_out_control = profile, record, control
+                            active_role = parts[1]
+                            print("Bound verified role " + active_role + " in memory.")
+                        except Exception as exc:
+                            print("Role binding failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/compare-roles "):
+                        try:
+                            if not adapter or len(roles) < 2:
+                                raise ValueError("Load an adapter and bind at least two roles")
+                            record = await adapter.history(session, prompt[len("/compare-roles "):].strip(),
+                                                           args.burp_timeout, policy.allowed_origins)
+                            result = await compare_roles(adapter, session, record, roles,
+                                                         policy, args.burp_timeout,
+                                                         evidence_store, discovery_store)
+                            print(json.dumps(result, indent=2))
+                        except Exception as exc:
+                            print("Role comparison failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/paired-query ") or prompt.startswith("/paired-callback "):
+                        try:
+                            parts = shlex.split(prompt)
+                            if ((parts[0] == "/paired-query" and len(parts) != 3) or
+                                (parts[0] == "/paired-callback" and len(parts) != 4)):
+                                raise ValueError("Usage: /paired-query HISTORY_ID PARAM or /paired-callback HISTORY_ID PARAM CALLBACK_BASE")
+                            if not adapter or not auth_profile:
+                                raise ValueError("Load an adapter and bind a session first")
+                            record = await adapter.history(session, parts[1], args.burp_timeout,
+                                                           policy.allowed_origins)
+                            record = replace(record, raw_request=without_credentials(record.raw_request))
+                            callback_value = None
+                            callback_token = None
+                            if parts[0] == "/paired-callback":
+                                if len(parts) != 4:
+                                    raise ValueError("Callback base URL is required")
+                                parsed = urlsplit(parts[3])
+                                if (parsed.username or parsed.password or parsed.query or parsed.fragment or
+                                        not parsed.hostname):
+                                    raise ValueError("Callback base must be a plain URL without credentials, query or fragment")
+                                if parsed.scheme != "https" and not (parsed.scheme == "http" and
+                                    parsed.hostname in ("127.0.0.1", "localhost")):
+                                    raise ValueError("Callback base must use HTTPS or loopback HTTP")
+                                surface = surface_from_record(record, active_role)
+                                if parts[2] not in surface["parameters"]:
+                                    raise ValueError("Parameter is absent from captured URL")
+                                discovery_store.add_surface(surface)
+                                origin = "%s://%s:%s" % tuple(surface["origin"])
+                                key = discovery_store.surface_key(
+                                    origin, surface["path"], surface["method"], parts[2], active_role)
+                                callback_token = discovery_store.register_callback(key)
+                                callback_value = parts[3].rstrip("/") + "/c/" + callback_token
+                            elif len(parts) != 3:
+                                raise ValueError("Usage: /paired-query HISTORY_ID PARAM")
+                            result = await paired_query_check(
+                                adapter, session, record, auth_profile, policy,
+                                args.burp_timeout, parts[2], evidence_store,
+                                discovery_store, active_role, callback_value)
+                            if callback_token:
+                                result["callback_token"] = callback_token
+                            print(json.dumps(result, indent=2))
+                        except Exception as exc:
+                            print("Paired check failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/callback-status "):
+                        print(json.dumps(discovery_store.callback_status(
+                            prompt[len("/callback-status "):].strip()), indent=2))
+                        continue
+                    if prompt.startswith("/workflow-run "):
+                        try:
+                            parts = shlex.split(prompt)
+                            active = len(parts) == 3 and parts[1] == "--active"
+                            if len(parts) != (3 if active else 2):
+                                raise ValueError("Usage: /workflow-run [--active] FILE")
+                            source = Path(parts[2] if active else parts[1])
+                            if source.stat().st_size > 1024 * 1024:
+                                raise ValueError("Workflow file exceeds 1 MiB")
+                            if not adapter or not auth_profile:
+                                raise ValueError("Load an adapter and bind a session first")
+                            definition = json.loads(source.read_text(encoding="utf-8"))
+                            result = await run_workflow(
+                                adapter, session, definition["steps"], auth_profile,
+                                policy, args.burp_timeout, evidence_store,
+                                discovery_store, allow_state_change=active)
+                            print(json.dumps(result, indent=2))
+                        except Exception as exc:
+                            print("Workflow failed: " + str(exc))
+                        continue
+                    if prompt.startswith("/review "):
+                        try:
+                            _, candidate_id, label = prompt.split(None, 2)
+                            discovery_store.review(int(candidate_id), label)
+                            print("Candidate review saved.")
+                        except Exception as exc:
+                            print("Review failed: " + str(exc))
                         continue
                     if prompt == "/scope":
                         print("Allowed origins: " + (
