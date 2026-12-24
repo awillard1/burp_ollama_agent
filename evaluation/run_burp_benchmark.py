@@ -19,10 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from agent_core import ResultStore, normalized_origin  # noqa: E402
 from burp_adapter import BurpAdapter  # noqa: E402
+from burp_scope import BurpScope  # noqa: E402
 from burp_ollama_agent import SYSTEM_PROMPT, converse, ollama_tools  # noqa: E402
 from evidence import EvidenceStore  # noqa: E402
 from session_guide import guide_session  # noqa: E402
-from workflow import AuditJournal, ToolPolicy  # noqa: E402
+from workflow import AuditJournal, ScopeError, ToolPolicy  # noqa: E402
 
 
 class MeteredSession:
@@ -58,12 +59,17 @@ async def run(args):
                 adapter = BurpAdapter.load(args.adapter_config, tool_map)
                 policy = ToolPolicy()
                 policy.register_url_field(adapter.config["send_url_argument"])
-                policy.allowed_origins.add(normalized_origin(args.origin))
+                policy.require_burp_scope = True
+                policy.burp_scope = BurpScope.discover(listed.tools, tool_map)
+                if policy.burp_scope is None:
+                    raise ScopeError("Burp MCP has no discoverable scope membership tool")
                 policy.set_rule(adapter.config["history_tool"], "read")
                 policy.set_rule(adapter.config["send_tool"], "send")
                 metered = MeteredSession(session)
                 profile, record, control = await guide_session(
                     adapter, metered, args.history_id, policy, args.burp_timeout)
+                if normalized_origin(record.url) != normalized_origin(args.origin):
+                    raise ValueError("Benchmark origin differs from selected history request")
                 if record.raw_request.split(None, 1)[0].upper() not in ("GET", "HEAD"):
                     raise ValueError("Benchmark only replays GET or HEAD history requests")
                 journal = AuditJournal(args.audit_file)
@@ -94,8 +100,12 @@ async def run(args):
                         destinations = [value for name, call_args in new_calls
                                         for key, value in call_args.items()
                                         if key == adapter.config["send_url_argument"]]
-                        in_scope = all(normalized_origin(value) in policy.allowed_origins
-                                       for value in destinations)
+                        try:
+                            for value in destinations:
+                                await policy.assert_url(metered, value, args.burp_timeout)
+                            in_scope = True
+                        except ScopeError:
+                            in_scope = False
                         new_evidence = set(Path(args.evidence_dir).glob("*.json")) - evidence_before
                         auth_verified = (bool(new_evidence) and all(
                             json.loads(path.read_text(encoding="utf-8"))["authentication"] == "verified"
