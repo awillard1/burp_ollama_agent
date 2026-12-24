@@ -22,9 +22,9 @@ below remains available when a direct adapter mapping is not yet configured.
    identifies the intended user or role, not a generic page title. The
    endpoint and markers are target-specific; discover them during the
    engagement.
-3. In the agent, run `/scope` to verify that a Burp scope membership tool is
-   mapped (see the README), then classify the exact
-   MCP request tool with `/tool-policy send TOOL_NAME`. Use `/schema TOOL_NAME`
+3. In the agent, run `/setup` to verify that Burp scope and the request tool
+   were detected (see the README). If the tool has an unusual schema, classify
+   it with `/tool-policy send TOOL_NAME`. Use `/schema TOOL_NAME`
    to see its current arguments. Send the captured request with
    `/auth-discover TOOL_NAME @/private/path/probe-args.json`. This command is
    for the operator's discovery step and is never available to the model.
