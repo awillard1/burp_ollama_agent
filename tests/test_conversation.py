@@ -5,7 +5,7 @@ import tempfile
 from types import SimpleNamespace
 
 from agent_core import ResultStore, normalized_origin
-from burp_ollama_agent import converse
+from burp_ollama_agent import converse, result_text
 from evidence import EvidenceStore
 from workflow import AuditJournal, ToolPolicy
 
@@ -48,6 +48,48 @@ class Session:
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_structured_tool_error_is_not_treated_as_success(self):
+        result = SimpleNamespace(is_error=False, content=[],
+                                 structured_content={"error": "No browser session"})
+        self.assertTrue(result_text(result).startswith("ERROR: "))
+
+    async def test_burp_browser_error_does_not_prompt_invented_ui_steps(self):
+        class BrowserOllama:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return SimpleNamespace(message=Message(calls=[
+                        ("browser_open", {"url": "https://allowed.example/"})]))
+                return SimpleNamespace(message=Message(
+                    "Try Tools > Browser to initialize the session."))
+
+        class BrowserSession:
+            async def call_tool(self, *_args, **_kwargs):
+                return SimpleNamespace(is_error=True, structured_content=None,
+                    content=[SimpleNamespace(type="text", text="No browser session available")])
+
+        tool = {"type": "function", "function": {"name": "browser_open",
+            "description": "Open browser", "parameters": {"type": "object",
+            "properties": {"url": {"type": "string"}}, "required": ["url"]}}}
+        policy = ToolPolicy()
+        policy.set_rule("browser_open", "send")
+        policy.allowed_origins.add(normalized_origin("https://allowed.example/"))
+        ollama = BrowserOllama()
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                await converse(BrowserSession(), ollama, "test",
+                    [{"role": "system", "content": "rules"},
+                     {"role": "user", "content": "open browser"}], [tool], None,
+                    8, 3, 10, 10, None, ResultStore(), policy, None,
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertEqual(ollama.calls, 1)
+        self.assertIn("No browser session available", output.getvalue())
+        self.assertNotIn("Tools > Browser", output.getvalue())
+
     async def test_compacted_chat_has_system_only_first(self):
         class StrictOllama:
             async def chat(self, **kwargs):
