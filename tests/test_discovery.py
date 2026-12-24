@@ -138,8 +138,8 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                         evidence = EvidenceStore(Path(directory) / "evidence")
                         records = await adapter.list_history(session, 5, policy)
                         store.add_history(records)
-                        self.assertEqual(len(records), 5)
-                        self.assertEqual(store.report()["surfaces"], 4)
+                        self.assertEqual(len(records), 8)
+                        self.assertEqual(store.report()["surfaces"], 7)
                         alpha_answers = iter(["lab-user", "please sign in"])
                         alpha, _, _ = await guide_session(
                             adapter, session, "history-1", policy, 5,
@@ -153,21 +153,53 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                         matrix = await compare_roles(adapter, session, record,
                             {"alpha": alpha, "beta": beta}, policy, 5, evidence, store)
                         self.assertTrue(matrix["cross_role_difference"])
-                        self.assertIsInstance(matrix["candidate_id"], int)
+                        self.assertIsNone(matrix["candidate_id"])
                         self.assertEqual(matrix["signed_out_status"], 401)
                         self.assertTrue(all(item["auth_verified"] for item in matrix["roles"].values()))
                         self.assertNotEqual(matrix["roles"]["alpha"]["body_sha256"],
                                             matrix["roles"]["beta"]["body_sha256"])
+                        failed_access = await compare_roles(adapter, session, record,
+                            {"alpha": alpha, "beta": beta}, policy, 5, evidence, store,
+                            {"owner_role": "alpha", "other_role": "beta",
+                             "protected_marker": "lab-user"})
+                        self.assertFalse(failed_access["access_assertion_passed"])
+                        self.assertIsNone(failed_access["candidate_id"])
+                        private = await adapter.history(session, "history-8", 5, policy)
+                        access = await compare_roles(adapter, session, private,
+                            {"alpha": alpha, "beta": beta}, policy, 5, evidence, store,
+                            {"owner_role": "alpha", "other_role": "beta",
+                             "protected_marker": "owner-secret-resource"})
+                        self.assertTrue(access["access_assertion_passed"])
+                        self.assertIsInstance(access["candidate_id"], int)
                         record = await adapter.history(session, "history-3", 5,
                                                        policy)
                         record = __import__("dataclasses").replace(
                             record, raw_request=without_credentials(record.raw_request))
                         paired = await paired_query_check(adapter, session, record, alpha,
                             policy, 5, "input", evidence, store, "alpha")
-                        self.assertEqual(paired["outcome"], "candidate")
+                        self.assertEqual(paired["outcome"], "signal_only")
+                        self.assertIsNone(paired["candidate_id"])
                         self.assertTrue(all(item["reflected"] and item["verified"]
                                             for item in paired["signals"]))
-                        store.review(paired["candidate_id"], "confirmed")
+                        with self.assertRaisesRegex(ValueError, "independent"):
+                            await paired_query_check(adapter, session, record,
+                                alpha, policy, 5, "input", evidence, store, "alpha",
+                                control_value="ordinary", probe_value="reflected-token",
+                                assertion={"type": "marker_transition",
+                                           "marker": "reflected-token"})
+                        asserted = await paired_query_check(adapter, session, record,
+                            alpha, policy, 5, "input", evidence, store, "alpha",
+                            control_value="ordinary", probe_value="activate",
+                            assertion={"type": "marker_transition",
+                                       "marker": "security-signal: access granted"})
+                        self.assertEqual(asserted["outcome"], "candidate")
+                        store.review(asserted["candidate_id"], "confirmed")
+                        status_asserted = await paired_query_check(adapter, session,
+                            record, alpha, policy, 5, "input", evidence, store, "alpha",
+                            control_value="ordinary", probe_value="deny",
+                            assertion={"type": "status_transition",
+                                       "control_status": 200, "probe_status": 403})
+                        self.assertEqual(status_asserted["outcome"], "candidate")
                         callback = await paired_query_check(adapter, session, record, alpha,
                             policy, 5, "input", evidence, store, "alpha",
                             callback_value="https://callback.example/c/test")
@@ -181,9 +213,32 @@ class DiscoveryMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual([s["status"] for s in workflow["steps"]], [200, 200])
                         package = json.loads(Path(workflow["steps"][1]["evidence_file"]).read_text())
                         self.assertIn("two", package["response"]["body_excerpt"])
+                        bound = await run_workflow(adapter, session, [
+                            {"history_id": "history-4", "capture": {"id": "next"}},
+                            {"history_id": "history-6",
+                             "bind_path": {"old-id": "id"},
+                             "bind_query": {"item": "id"},
+                             "bind_headers": {"X-Trace": "id"},
+                             "expect": {"status": 200, "json_equals": {
+                                 "id": "two", "item": "two", "trace": "two"}}},
+                        ], alpha, policy, 5, evidence, store)
+                        self.assertEqual(bound["steps"][-1]["status"], 200)
+                        with self.assertRaisesRegex(ValueError, "State-changing"):
+                            await run_workflow(adapter, session, [
+                                {"history_id": "history-4", "capture": {"id": "next"}},
+                                {"history_id": "history-7", "bind_json": {"item": "id"}}],
+                                alpha, policy, 5, evidence, store)
+                        active = await run_workflow(adapter, session, [
+                            {"history_id": "history-4", "capture": {"id": "next"}},
+                            {"history_id": "history-7", "bind_path": {"old-id": "id"},
+                             "bind_json": {"item": "id"},
+                             "expect": {"status": 200, "json_equals": {
+                                 "id": "two", "item": "two"}}},
+                        ], alpha, policy, 5, evidence, store, allow_state_change=True)
+                        self.assertEqual(active["steps"][-1]["status"], 200)
                         self.assertEqual(store.report()["requests_per_confirmed"],
                                          store.report()["target_requests"])
-                        self.assertIn(paired["candidate_id"],
+                        self.assertIn(asserted["candidate_id"],
                             [item["id"] for item in store.report()["recent_candidates"]])
                         with self.assertRaisesRegex(ValueError, "not available"):
                             await run_workflow(adapter, session,
