@@ -44,6 +44,18 @@ class AdapterSetupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             configure_adapter(tool_map, ask=lambda _: next(answers), show=lambda _: None)
 
+    def test_signed_out_control_disables_native_session_rules(self):
+        tool_map = {
+            "get_history": {"parameters": {"type": "object", "properties": {}}},
+            "send_request": {"parameters": {"type": "object", "properties": {
+                "url": {"type": "string"}, "raw_request": {"type": "string"},
+                "apply_rules": {"type": "boolean"}}}},
+        }
+        adapter = BurpAdapter(dict(MAPPING, session_handling_argument="apply_rules"),
+                              tool_map)
+        self.assertFalse(adapter.send_arguments("https://example.test/", "GET /", False)["apply_rules"])
+        self.assertTrue(adapter.send_arguments("https://example.test/", "GET /", True)["apply_rules"])
+
 
 class AdapterWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_guided_session_replay_and_evidence(self):
