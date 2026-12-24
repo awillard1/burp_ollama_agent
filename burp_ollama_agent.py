@@ -17,10 +17,11 @@ from urllib.parse import urljoin, urlsplit
 
 from jsonschema import ValidationError, validate
 
-from burp_adapter import BurpAdapter, configure_adapter, replay_bound
+from burp_adapter import BurpAdapter, auto_discover_adapter, configure_adapter, replay_bound
 from burp_scope import BurpScope
 from evidence import EvidenceStore
 from session_guide import guide_session, without_credentials
+from setup_wizard import run_wizard
 from discovery_store import DiscoveryStore, js_routes, surface_from_record
 from discovery_engine import compare_roles, paired_query_check, run_workflow
 
@@ -410,6 +411,8 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="Installed Ollama model tag")
+    parser.add_argument("--no-wizard", action="store_true",
+                        help="Start at the chat prompt instead of the guided task menu")
     parser.add_argument("--burp-url", default="http://127.0.0.1:9877/mcp",
                         help="Burp MCP URL shown in the Agents tab")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434",
@@ -453,8 +456,12 @@ async def main():
     else:
         available = await ollama.list()
         names = [item.model for item in available.models]
-        print("Installed Ollama models:", ", ".join(names) or "none")
-        model = input("Model tag: ").strip()
+        if len(names) == 1:
+            model = names[0]
+            print("Using installed Ollama model: " + model)
+        else:
+            print("Installed Ollama models:", ", ".join(names) or "none")
+            model = input("Model tag: ").strip()
     if not model:
         parser.error("An Ollama model tag is required")
     try:
@@ -499,7 +506,8 @@ async def main():
                 journal = AuditJournal(args.audit_file)
                 evidence_store = EvidenceStore(".agent-data/evidence")
                 discovery_store = DiscoveryStore(".agent-data/discovery.sqlite3")
-                adapter = None
+                adapter, adapter_status = await auto_discover_adapter(
+                    session, listed.tools, tool_map, policy, min(args.burp_timeout, 8))
                 selected_history = None
                 signed_out_control = None
                 auth_profile = None
@@ -510,8 +518,9 @@ async def main():
                       "/call NAME {json}, /use PATTERN, /quit, or a request.")
                 readiness = policy.readiness(tool_map)
                 print("Burp setup: scope " + (readiness["scope_source"] or "unavailable via MCP")
-                      + f"; {len(readiness['send_tools'])} sending tools auto-classified"
-                      + f"; {len(readiness['manual_tools'])} tools need review. Type /setup for details.")
+                      + "; history/replay " + ("ready" if adapter else "optional setup needed")
+                      + "; browser " + ("ready" if readiness["browser_tools"] else "unavailable")
+                      + ". Type /setup for next steps.")
                 browser_note = ""
                 if (policy.rules.get("browser") == "browser" and
                         "browser_dom_invader_read" in tool_map):
@@ -526,6 +535,29 @@ async def main():
                              + "\nPrior local audit summary: " + json.dumps(journal.summary())}]
                 use_pattern = None
                 results = ResultStore()
+
+                async def wizard_call(name, arguments):
+                    output = await execute_tool(session, name, arguments, args.burp_timeout,
+                                                tool_map, policy, None, results, journal)
+                    preview = json.loads(output)["text"]
+                    if preview.startswith(("ERROR:", "WARNING:")):
+                        raise ValueError(preview[:500])
+
+                async def wizard():
+                    nonlocal auth_profile, selected_history, signed_out_control
+                    result = await run_wizard(session, tool_map, policy, adapter,
+                                              args.burp_timeout, wizard_call)
+                    if result.profile is not None:
+                        auth_profile = result.profile
+                        selected_history = result.history
+                        signed_out_control = result.signed_out_control
+
+                if not args.no_wizard:
+                    try:
+                        await wizard()
+                    except Exception as exc:
+                        print("Wizard could not finish: " + str(exc) +
+                              ". You can retry with /wizard or continue in chat.")
                 while True:
                     try:
                         prompt = input("\nYou: ").strip()
@@ -534,6 +566,17 @@ async def main():
                         break
                     if prompt == "/quit":
                         break
+                    if prompt == "/wizard":
+                        if adapter is None:
+                            adapter, adapter_status = await auto_discover_adapter(
+                                session, listed.tools, tool_map, policy,
+                                min(args.burp_timeout, 8))
+                        try:
+                            await wizard()
+                        except Exception as exc:
+                            print("Wizard could not finish: " + str(exc) +
+                                  ". Try /setup for details.")
+                        continue
                     if prompt == "/tools":
                         for tool in tools:
                             print(tool["function"]["name"])
@@ -542,12 +585,30 @@ async def main():
                         print(json.dumps(browser_session_tools(tools), indent=2))
                         continue
                     if prompt == "/setup":
+                        if adapter is None:
+                            adapter, adapter_status = await auto_discover_adapter(
+                                session, listed.tools, tool_map, policy,
+                                min(args.burp_timeout, 8))
+                        readiness = policy.readiness(tool_map)
+                        print("Scope: " + (readiness["scope_source"] or "unavailable"))
+                        print("Browser tools: " + (", ".join(readiness["browser_tools"])
+                                                   or "none advertised"))
+                        print("History/replay: " + ("ready (" + adapter_status + ")"
+                                                    if adapter else adapter_status))
+                        if not readiness["scope_ready"]:
+                            print("Next: Burp must expose scope checks before active requests.")
+                        elif adapter is None:
+                            print("Next for authenticated replay: use /adapter-setup FILE "
+                                  "if your Burp version has unusual history/send schemas. "
+                                  "Browser and other classified tools can still be used now.")
+                        else:
+                            print("Next for authenticated replay: choose a harmless identity "
+                                  "request in Burp history, then /session-guide HISTORY_ID.")
+                        print("Use /setup-details for all tool classifications.")
+                        continue
+                    if prompt == "/setup-details":
                         readiness = policy.readiness(tool_map)
                         print(json.dumps(readiness, indent=2))
-                        if not readiness["scope_ready"]:
-                            print("Configure scope once in Burp Suite. This MCP connection "
-                                  "advertises neither a scope checker nor server-side "
-                                  "scope enforcement; active requests remain blocked.")
                         continue
                     if prompt == "/audit":
                         print(json.dumps(journal.summary(), indent=2))
@@ -572,6 +633,7 @@ async def main():
                             policy.register_url_field(adapter.config["send_url_argument"])
                             policy.set_rule(adapter.config["history_tool"], "read")
                             policy.set_rule(adapter.config["send_tool"], "send")
+                            adapter_status = "Manually mapped"
                             print("Loaded typed Burp history and send adapter.")
                         except Exception as exc:
                             print("Adapter rejected: " + str(exc))
@@ -587,6 +649,7 @@ async def main():
                             policy.register_url_field(adapter.config["send_url_argument"])
                             policy.set_rule(adapter.config["history_tool"], "read")
                             policy.set_rule(adapter.config["send_tool"], "send")
+                            adapter_status = "Manually mapped"
                             print("Saved and loaded adapter: " + target)
                         except Exception as exc:
                             print("Adapter setup failed: " + str(exc))
