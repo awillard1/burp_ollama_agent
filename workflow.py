@@ -11,7 +11,7 @@ from agent_core import normalized_origin
 
 
 SECRET_HEADER = re.compile(r"(?im)^(authorization|cookie|set-cookie|proxy-authorization):[^\r\n]*")
-SECRET_JSON = re.compile(r'(?i)("(?:authorization|cookie|set-cookie|access_token|refresh_token|api_key)"\s*:\s*)"[^"]*"')
+SECRET_JSON = re.compile(r'(?i)("(?:authorization|cookie|set-cookie|access_token|refresh_token|api_key|session_id|sessionid|csrf_token|xsrf_token|password|secret)"\s*:\s*)"[^"]*"')
 URL_FIELDS = {"url", "target_url", "request_url", "origin"}
 
 
@@ -36,7 +36,9 @@ def redact_data(value):
     if isinstance(value, dict):
         return {key: ("[REDACTED]" if key.lower() in
                      {"authorization", "cookie", "set-cookie", "access_token",
-                      "refresh_token", "api_key"} else redact_data(item))
+                      "refresh_token", "api_key", "session_id", "sessionid",
+                      "csrf_token", "xsrf_token", "password", "secret"}
+                     else redact_data(item))
                 for key, item in value.items()}
     if isinstance(value, list):
         return [redact_data(item) for item in value]
@@ -116,15 +118,17 @@ class AuthProfile:
         self.origin = normalized_origin(config["origin"])
         self.probe_tool = config["probe_tool"]
         self.probe_args = config["probe_args"]
+        self.url_field = config.get("url_field", "url")
         self.probe_response_path = config["probe_response_path"]
         self.probe_status_path = config["probe_status_path"]
         self.expected_status = int(config.get("expected_status", 200))
         self.expected_marker = config["expected_marker"]
         self.denied_marker = config.get("denied_marker", "")
+        self.signed_out_status = config.get("signed_out_status")
         self.request_field = config.get("request_field", "raw_request")
-        if not self.expected_marker or not self.denied_marker:
-            raise ValueError("Both expected_marker and denied_marker are required")
-        probe_url = self.probe_args.get("url") or self.probe_args.get("target_url")
+        if not self.expected_marker or not (self.denied_marker or self.signed_out_status):
+            raise ValueError("Expected marker and signed-out marker or status are required")
+        probe_url = self.probe_args.get(self.url_field)
         if normalized_origin(probe_url) != self.origin:
             raise ValueError("Authentication probe must target the profile origin")
         raw = self.probe_args[self.request_field]
@@ -184,7 +188,7 @@ class AuthProfile:
             raise AuthError("Authentication probe returned the wrong HTTP status")
         if not isinstance(body, str) or self.expected_marker not in body:
             raise AuthError("Authentication marker absent; session may have expired")
-        if self.denied_marker in body:
+        if self.denied_marker and self.denied_marker in body:
             raise AuthError("Unauthenticated marker present in probe response")
         return True
 
@@ -197,7 +201,10 @@ class AuthProfile:
             body = _nested(structured, self.probe_response_path)
         except (ValueError, TypeError):
             return "Authentication state unknown: active response fields are missing"
-        if status == 401 or (isinstance(body, str) and self.denied_marker in body):
+        if status == 401 or (self.signed_out_status is not None and
+                             status == int(self.signed_out_status)) or (
+                                 isinstance(body, str) and self.denied_marker and
+                                 self.denied_marker in body):
             return "Authentication lost: active response looks signed out"
         if 300 <= status < 400:
             return "Authentication state unknown: active response redirected"
@@ -227,6 +234,10 @@ class ToolPolicy:
     def __init__(self):
         self.rules = {}
         self.allowed_origins = set()
+        self.url_fields = set(URL_FIELDS)
+
+    def register_url_field(self, field):
+        self.url_fields.add(field.lower())
 
     def set_rule(self, name, kind):
         if kind not in ("read", "send"):
@@ -252,7 +263,7 @@ class ToolPolicy:
             elif isinstance(value, list):
                 for child in value:
                     walk(child, key)
-            elif isinstance(value, str) and (key in URL_FIELDS or key.endswith("_url")):
+            elif isinstance(value, str) and (key in self.url_fields or key.endswith("_url")):
                 urls.append(value)
 
         walk(arguments)
