@@ -8,13 +8,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from agent_core import normalized_origin
-from burp_adapter import BurpAdapter, configure_adapter, replay_bound
+from burp_adapter import BurpAdapter, auto_discover_adapter, configure_adapter, replay_bound
 from burp_ollama_agent import ollama_tools
 from evidence import EvidenceStore
 from session_guide import guide_session
@@ -58,6 +59,61 @@ class AdapterSetupTests(unittest.TestCase):
 
 
 class AdapterWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_setup_maps_passive_history_without_sending(self):
+        origin = "https://lab.example"
+        raw = "GET /me HTTP/1.1\r\nHost: lab.example\r\nCookie: sid=secret\r\n\r\n"
+        tools = [SimpleNamespace(name="get_history", input_schema={
+            "type": "object", "properties": {}},
+            annotations=SimpleNamespace(read_only_hint=True)),
+            SimpleNamespace(name="send_request", input_schema={
+                "type": "object", "properties": {"url": {"type": "string"},
+                    "raw_request": {"type": "string"}},
+                "required": ["url", "raw_request"]}, annotations=None)]
+        tool_map = {tool.name: {"parameters": tool.input_schema} for tool in tools}
+        policy = ToolPolicy()
+        policy.set_rule("send_request", "send")
+
+        class Session:
+            calls = []
+
+            async def call_tool(self, name, arguments, read_timeout_seconds):
+                self.calls.append((name, arguments))
+                return SimpleNamespace(is_error=False, structured_content={
+                    "requests": [{"id": "h1", "url": origin + "/me",
+                                  "raw_request": raw}]})
+
+        session = Session()
+        adapter, status = await auto_discover_adapter(
+            session, tools, tool_map, policy)
+        self.assertEqual(session.calls, [("get_history", {})])
+        self.assertEqual(adapter.config["history_url_path"], "url")
+        self.assertEqual(adapter.config["send_status_path"], "auto")
+        self.assertNotIn("secret", str(adapter.config))
+        response = SimpleNamespace(structured_content={
+            "response": {"status": 200, "body": "user: alice"},
+            "effective_request": raw})
+        self.assertEqual(adapter.response(response)["status"], 200)
+        self.assertEqual(adapter.response_paths(response.structured_content),
+                         ("response.status", "response.body"))
+        self.assertEqual(adapter.effective_request(response), raw)
+        self.assertIn("passive history", status)
+
+    async def test_auto_setup_refuses_ambiguous_sender_without_history_read(self):
+        tools = [SimpleNamespace(name="get_history", input_schema={
+            "type": "object", "properties": {}},
+            annotations=SimpleNamespace(read_only_hint=True)),
+            SimpleNamespace(name="send_request", input_schema={
+                "type": "object", "properties": {"url": {"type": "string"},
+                    "raw_request": {"type": "string"}, "mode": {"type": "string"}},
+                "required": ["url", "raw_request", "mode"]}, annotations=None)]
+        class Session:
+            async def call_tool(self, *_args, **_kwargs):
+                raise AssertionError("History should not be read")
+        policy = ToolPolicy()
+        policy.set_rule("send_request", "send")
+        adapter, _ = await auto_discover_adapter(Session(), tools, {}, policy)
+        self.assertIsNone(adapter)
+
     async def test_guided_session_replay_and_evidence(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -82,12 +138,14 @@ class AdapterWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     listed = await session.list_tools()
                     tool_map = {t["function"]["name"]: t["function"]
                                 for t in ollama_tools(listed.tools)}
-                    adapter = BurpAdapter(MAPPING, tool_map)
                     policy = ToolPolicy()
                     policy.set_rule("send_request", "send")
+                    adapter, _ = await auto_discover_adapter(
+                        session, listed.tools, tool_map, policy)
+                    self.assertIsNotNone(adapter)
                     policy.allowed_origins.add(normalized_origin(
                         f"http://127.0.0.1:{port}"))
-                    answers = iter(["lab-user", "please sign in"])
+                    answers = iter(["1", "please sign in"])
                     profile, record, control = await guide_session(
                         adapter, session, "history-1", policy, 5,
                         ask=lambda _: next(answers), show=lambda _: None)
