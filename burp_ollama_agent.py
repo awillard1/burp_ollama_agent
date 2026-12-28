@@ -81,6 +81,9 @@ or Burp version when a product-specific instruction is needed.
 Do not treat a possible SQL injection or other weakness as a finding until
 responses and controls support it. An open agent browser should be reused;
 do not close it merely because a fresh browser start was refused.
+Browser inspect, interact, script, capture, and read_probe act on the current
+tab and do not take a URL. Inspect fields by selector when the initial snapshot
+has unnamed controls; do not repeat the same inspection without a page change.
 """
 
 
@@ -184,8 +187,10 @@ def select_model_tools(prompt, tools, pattern=None, max_tools=8, max_chars=10000
 
 def result_text(result):
     parts = []
+    original_texts = []
     for item in result.content:
         if getattr(item, "type", None) == "text":
+            original_texts.append(item.text)
             try:
                 parts.append(json.dumps(redact_data(json.loads(item.text)), ensure_ascii=False))
             except (ValueError, TypeError):
@@ -200,7 +205,16 @@ def result_text(result):
         str(structured.get("status", "")).lower() == "error"))
     if structured is not None:
         structured_text = json.dumps(redact_data(structured), ensure_ascii=False)
-        if structured_text not in parts:
+        duplicate_text_wrapper = False
+        if (isinstance(structured, dict) and set(structured) == {"text"} and
+                isinstance(structured["text"], str) and len(original_texts) == 1):
+            try:
+                duplicate_text_wrapper = (json.loads(original_texts[0]) ==
+                                          json.loads(structured["text"]))
+            except ValueError:
+                duplicate_text_wrapper = (original_texts[0].strip() ==
+                                          structured["text"].strip())
+        if not duplicate_text_wrapper and structured_text not in parts:
             parts.append(structured_text)
     return redact(("ERROR: " if getattr(result, "is_error", False) or structured_error else "")
                   + ("\n".join(parts) or "[empty result]"))
@@ -219,6 +233,13 @@ async def call_burp(session, name, arguments, timeout):
 
 async def execute_tool(session, name, arguments, timeout, tool_map, policy,
                        auth_profile, results, journal, operator_initiated=False):
+    ignored_browser_url = False
+    if (name == "browser" and arguments.get("action") in
+            {"inspect", "interact", "script", "read_probe", "capture", "close", "show"}
+            and "url" in arguments):
+        arguments = dict(arguments)
+        arguments.pop("url")
+        ignored_browser_url = True
     if name == "browser" and arguments.get("action") in ("start", "navigate"):
         value = arguments.get("url")
         if isinstance(value, str):
@@ -244,6 +265,8 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
                                auth_profile.probe_args, auth_profile)
         await asyncio.wait_for(auth_profile.verify(session, timeout, policy), timeout + 5)
     content, result = await call_burp(session, name, arguments, timeout)
+    if ignored_browser_url and not content.startswith(("ERROR:", "WARNING:")):
+        content = "Browser used the current tab; ignored an unrelated url argument.\n" + content
     if name == "browser" and not content.startswith(("ERROR:", "WARNING:")):
         action = arguments.get("action")
         if action in ("start", "navigate") and isinstance(arguments.get("url"), str):
@@ -277,6 +300,8 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                    control=None, evidence_store=None):
     calls = 0
     browser_recoveries = 0
+    last_browser_inspect = None
+    repeated_browser_inspects = 0
     pinned = ()
     rounds = 0
     while True:
@@ -393,6 +418,20 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                 elif calls >= max_calls:
                     content = "ERROR: Tool-call limit reached for this turn."
                 else:
+                    if name == "browser" and args.get("action") == "inspect":
+                        signature = json.dumps({key: value for key, value in args.items()
+                                                if key != "url"}, sort_keys=True,
+                                               ensure_ascii=False)
+                        repeated_browser_inspects = (repeated_browser_inspects + 1
+                            if signature == last_browser_inspect else 1)
+                        last_browser_inspect = signature
+                        if repeated_browser_inspects >= 3:
+                            raise PolicyError("Model repeated the same browser inspection "
+                                              "without progressing; inspect a specific "
+                                              "selector or interact with a discovered control")
+                    elif name == "browser":
+                        repeated_browser_inspects = 0
+                        last_browser_inspect = None
                     calls += 1
                     tool_map = {t["function"]["name"]: t["function"] for t in all_tools}
                     content = await execute_tool(session, name, args, burp_timeout,
@@ -402,6 +441,15 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                         tool_text = json.loads(content).get("text", "")
                     except (ValueError, TypeError, AttributeError):
                         tool_text = content
+                    if (name == "browser" and args.get("action") == "inspect" and
+                            repeated_browser_inspects == 2 and
+                            not str(tool_text).startswith(("ERROR:", "WARNING:"))):
+                        content = json.dumps({"inspection": json.loads(content),
+                                              "next_step": "The page is unchanged. If fields "
+                                              "are unnamed, inspect selector input with "
+                                              "all_matches true to identify field types, "
+                                              "then fill a unique target."},
+                                             ensure_ascii=False)
                     if (name == "browser" and args.get("action") == "start" and
                             isinstance(args.get("url"), str) and calls < max_calls and
                             "this session already owns a browser session" in
@@ -459,6 +507,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                                error_kind=kind)
                 if (name == "browser" and name in selected_names and
                         isinstance(exc, (ScopeError, PolicyError, ValidationError)) and
+                        "repeated the same browser inspection" not in str(exc).lower() and
                         policy.browser_current_url and browser_recoveries < 2 and
                         calls < max_calls):
                     try:
@@ -510,6 +559,10 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                     print("No obvious session-start tool was identified by name. "
                           "Inspect the advertised browser tools with /browser-tools; "
                           "the agent cannot infer how to initialize a session.")
+            elif "repeated the same browser inspection" in burp_failure_text.lower():
+                print("Agent: The model repeated the same inspection without a page "
+                      "change. The current tab remains open. Inspect a specific form "
+                      "selector or choose a model with more reliable tool calling.")
             elif burp_failure == "browser" and browser_recovery_attempted:
                 print("Agent: The existing browser could not navigate to that URL. "
                       "Burp's origin and scope rules still apply. Inspect the existing tab "
