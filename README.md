@@ -185,6 +185,11 @@ offers the same path when Burp advertises the required browser interactions.
 Filled values are redacted if Burp echoes them in tool output. If Burp rejects
 the interaction schema, the guide stops and shows the failure; it does not
 retry a submitted login.
+If the login form remains visible after submission, the guide reports that
+authentication is unverified. Later agent turns carry that state and label
+browser testing as unauthenticated. A changed page alone does not prove the
+intended account; inspect an account marker before relying on authenticated
+findings.
 
 `browser` actions such as `inspect` and `interact` always use the current tab.
 If a model unnecessarily adds `url` to one of those actions, the client drops
