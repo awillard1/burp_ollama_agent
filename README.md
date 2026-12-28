@@ -176,6 +176,16 @@ different origin or Burp rejects a path, the agent keeps Burp scope unchanged
 and inspects the selected tab so the task can continue. Direct operator
 `/call browser ...` navigation can select a different in-scope origin.
 
+For a login form, run `/browser-login` on the current agent tab. The guide
+inspects visible controls, lets you choose the username and password fields by
+number, asks for the password with hidden input, fills the selected fields,
+clicks the observed login button, and inspects the resulting page. It reports
+submission separately from authentication verification. The startup wizard
+offers the same path when Burp advertises the required browser interactions.
+Filled values are redacted if Burp echoes them in tool output. If Burp rejects
+the interaction schema, the guide stops and shows the failure; it does not
+retry a submitted login.
+
 `browser` actions such as `inspect` and `interact` always use the current tab.
 If a model unnecessarily adds `url` to one of those actions, the client drops
 that field and reports what it did. Repeated identical inspections stop after
