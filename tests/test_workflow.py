@@ -138,6 +138,22 @@ class AuthProbeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BrowserPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_selected_browser_origin_blocks_model_navigation_only(self):
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        policy.browser_target_origin = normalized_origin("http://localhost:81")
+        policy.allowed_origins.add(normalized_origin("http://other.example"))
+        with self.assertRaisesRegex(ValueError, "selected application"):
+            await policy.authorize(None, 5, "browser", {"action": "navigate",
+                "url": "http://other.example/"})
+        await policy.authorize(None, 5, "browser", {"action": "navigate",
+            "url": "http://other.example/"}, browser_operator=True)
+        with self.assertRaisesRegex(ValueError, "operator may close"):
+            await policy.authorize(None, 5, "browser", {"action": "close"})
+        with self.assertRaisesRegex(ValueError, "uses the current tab"):
+            await policy.authorize(None, 5, "browser", {
+                "action": "inspect", "url": "relative-page"})
+
     async def test_dom_invader_read_classification_excludes_active_commands(self):
         tool = SimpleNamespace(name="browser_dom_invader_read",
             input_schema={"type": "object", "properties": {
