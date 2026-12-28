@@ -15,6 +15,7 @@ class WizardResult:
     profile: object = None
     history: object = None
     signed_out_control: object = None
+    browser_login_status: str | None = None
 
 
 def browser_login_supported(tool_map):
@@ -53,10 +54,14 @@ async def run_browser_login(call, ask=input, secret_ask=getpass.getpass, show=pr
         item.get("name") or f"Unnamed field {index}" for index, item in
         enumerate(fields, 1)])]
     remaining = [item for item in fields if item is not username_field]
-    show("Choose the password field:")
-    password_field = remaining[_choose(ask, show, [
-        item.get("name") or f"Unnamed field {index}" for index, item in
-        enumerate(remaining, 1)])]
+    if len(remaining) == 1:
+        password_field = remaining[0]
+        show("Using the remaining field for the password.")
+    else:
+        show("Choose the password field:")
+        password_field = remaining[_choose(ask, show, [
+            item.get("name") or f"Unnamed field {index}" for index, item in
+            enumerate(remaining, 1)])]
     login_buttons = [item for item in buttons if "login" in item.get("name", "").lower()]
     if len(login_buttons) == 1:
         submit = login_buttons[0]
@@ -74,9 +79,25 @@ async def run_browser_login(call, ask=input, secret_ask=getpass.getpass, show=pr
                            "target": {"ref": password_field["ref"]}, "value": password})
     await call("browser", {"action": "interact", "interaction": "click",
                            "target": {"ref": submit["ref"]}})
-    await call("browser", {"action": "inspect"})
-    show("Login submitted. Review the resulting page for the intended account; "
-         "submission alone does not verify authentication.")
+    after = await call("browser", {"action": "inspect"})
+    try:
+        after_targets = json.loads(after)["targets"]
+    except (ValueError, TypeError, KeyError):
+        show("Login was submitted, but the resulting page could not be inspected. "
+             "Authentication is not verified.")
+        return "unverified"
+    login_form_remains = (sum(item.get("role") == "textbox" for item in after_targets) >= 2
+                          and any(item.get("role") == "button" and
+                                  "login" in item.get("name", "").lower()
+                                  for item in after_targets))
+    if login_form_remains:
+        show("The login form is still visible after submission. Authentication "
+             "is not verified. Check the entered username and password before "
+             "treating later tests as authenticated.")
+        return "login_form_remains"
+    show("The login form is no longer visible, but the intended account is not "
+         "verified. Inspect an account marker before authenticated testing.")
+    return "unverified"
 
 
 async def run_wizard(session, tool_map, policy, adapter, timeout, call,
@@ -127,7 +148,9 @@ async def run_wizard(session, tool_map, policy, adapter, timeout, call,
         choice = (next_steps[_choose(ask, show, next_steps)]
                   if len(next_steps) > 1 else next_steps[0])
         if choice == "Sign in using the visible form":
-            await run_browser_login(call, ask=ask, show=show)
+            policy.browser_auth_status = "unverified"
+            login_status = await run_browser_login(call, ask=ask, show=show)
+            return WizardResult(browser_login_status=login_status)
         elif choice == "Initialize DOM Invader":
                 await call("browser_dom_invader_read", {"command": "tasks.list"})
                 show("Navigate or reload the agent tab before reading DOM Invader findings.")
