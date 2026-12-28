@@ -240,6 +240,9 @@ class ToolPolicy:
         self.burp_enforces_scope = False
         self.require_burp_scope = False
         self.url_fields = set(URL_FIELDS)
+        self.browser_current_url = None
+        self.browser_target_origin = None
+        self.browser_allowed_origins = set()
 
     async def assert_url(self, session, url, timeout):
         normalized_origin(url)
@@ -253,16 +256,30 @@ class ToolPolicy:
             raise ScopeError("URL is outside allowed origins")
 
     async def authorize(self, session, timeout, name, arguments,
-                        auth_profile=None, auth_discovery=False):
+                        auth_profile=None, auth_discovery=False,
+                        browser_operator=False):
         if self.rules.get(name) == "browser":
             action = arguments.get("action")
+            if action not in ("start", "navigate", "allow_origin") and "url" in arguments:
+                raise PolicyError("This browser action uses the current tab; omit url")
+            if action == "close" and not browser_operator:
+                raise PolicyError("Only the operator may close the agent browser session")
             if action == "allow_origin":
                 # Burp performs its own explicit approval and scope update.
                 return self.check(name, arguments, auth_profile, auth_discovery,
                                   scope_verified=self.require_burp_scope)
             if action == "start" and not isinstance(arguments.get("url"), str):
                 raise ScopeError("Browser start needs an explicit in-scope URL")
-        urls = self._urls(arguments)
+            if (action in ("start", "navigate") and
+                    isinstance(arguments.get("url"), str) and
+                    self.browser_target_origin is not None and not browser_operator):
+                origin = normalized_origin(arguments["url"])
+                if (origin != self.browser_target_origin and
+                        origin not in self.browser_allowed_origins):
+                    raise ScopeError("Browser URL differs from the selected application. "
+                                     "Use the current agent tab or select another target "
+                                     "with /wizard or direct /call.")
+        urls = self._tool_urls(name, arguments)
         for url in urls:
             await self.assert_url(session, url, timeout)
         return self.check(name, arguments, auth_profile, auth_discovery,
@@ -281,6 +298,13 @@ class ToolPolicy:
                 urls.append(value)
         walk(arguments)
         return urls
+
+    def _tool_urls(self, name, arguments):
+        if self.rules.get(name) == "browser":
+            value = arguments.get("url")
+            return ([value] if arguments.get("action") in ("start", "navigate")
+                    and isinstance(value, str) else [])
+        return self._urls(arguments)
 
     def register_url_field(self, field):
         self.url_fields.add(field.lower())
@@ -362,7 +386,7 @@ class ToolPolicy:
             raise PolicyError("Tool is unclassified; set /tool-policy before calling it")
         if self.require_burp_scope and not scope_verified:
             raise ScopeError("Use live Burp scope authorization before calling a tool")
-        urls = self._urls(arguments)
+        urls = self._tool_urls(name, arguments)
         if kind == "browser":
             action = arguments.get("action")
             allowed = {"start", "navigate", "allow_origin", "inspect", "interact",
