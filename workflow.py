@@ -243,6 +243,7 @@ class ToolPolicy:
         self.browser_current_url = None
         self.browser_target_origin = None
         self.browser_allowed_origins = set()
+        self.browser_auth_status = "unknown"
 
     async def assert_url(self, session, url, timeout):
         normalized_origin(url)
