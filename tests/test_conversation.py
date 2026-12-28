@@ -48,6 +48,50 @@ class Session:
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_agent_browser_is_reused_after_start_refusal(self):
+        class BrowserOllama:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, **_kwargs):
+                self.calls += 1
+                return SimpleNamespace(message=(Message(calls=[("browser", {
+                    "action": "start", "url": "http://localhost:81/login.php"})])
+                    if self.calls == 1 else Message("Existing tab was navigated.")))
+
+        class BrowserSession:
+            def __init__(self):
+                self.actions = []
+
+            async def call_tool(self, _name, arguments, **_kwargs):
+                self.actions.append(arguments["action"])
+                if arguments["action"] == "start":
+                    return SimpleNamespace(is_error=False, content=[],
+                        structured_content={"error": "This session already owns a browser session. Close it before starting another."})
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"url": arguments["url"], "ok": True})
+
+        tool = {"type": "function", "function": {"name": "browser",
+            "description": "Burp browser", "parameters": {"type": "object",
+            "properties": {"action": {"type": "string", "enum": ["start", "navigate"]},
+                           "url": {"type": "string"}}, "required": ["action"]}}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        policy.allowed_origins.add(normalized_origin("http://localhost:81"))
+        session = BrowserSession()
+        ollama = BrowserOllama()
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                await converse(session, ollama, "test",
+                    [{"role": "system", "content": "rules"},
+                     {"role": "user", "content": "open login"}], [tool], None,
+                    8, 3, 10, 10, None, ResultStore(), policy, None,
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertEqual(session.actions, ["start", "navigate"])
+        self.assertEqual(ollama.calls, 2)
+        self.assertIn("Navigating its existing tab", output.getvalue())
+
     async def test_structured_tool_error_is_not_treated_as_success(self):
         result = SimpleNamespace(is_error=False, content=[],
                                  structured_content={"error": "No browser session"})
