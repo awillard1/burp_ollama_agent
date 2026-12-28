@@ -1,6 +1,7 @@
 import unittest
 import contextlib
 import io
+import json
 import tempfile
 from types import SimpleNamespace
 
@@ -49,6 +50,34 @@ class Session:
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_browser_interact_schema_error_points_to_guided_login(self):
+        class BrowserOllama:
+            async def chat(self, **_kwargs):
+                return SimpleNamespace(message=Message(calls=[("browser", {
+                    "action": "interact", "target": {"ref": "observed"}})]))
+
+        class BrowserSession:
+            async def call_tool(self, _name, _arguments=None, **_kwargs):
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"error": "Invalid arguments for tool "
+                        "'browser_interact': missing required field 'action'."})
+
+        tool = {"type": "function", "function": {"name": "browser",
+            "description": "Burp browser", "parameters": {"type": "object",
+            "properties": {"action": {"type": "string"},
+                           "target": {"type": "object"}}, "required": ["action"]}}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                await converse(BrowserSession(), BrowserOllama(), "test",
+                    [{"role": "system", "content": "rules"},
+                     {"role": "user", "content": "log in"}], [tool], None,
+                    8, 3, 10, 10, None, ResultStore(), policy, None,
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertIn("/browser-login", output.getvalue())
+
     async def test_text_wrapper_does_not_duplicate_browser_snapshot(self):
         snapshot = '{"count":2,"targets":[]}'
         result = SimpleNamespace(is_error=False,
@@ -78,6 +107,49 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                 None, ResultStore(), AuditJournal(directory + "/audit.jsonl"))
         self.assertEqual(session.arguments, {"action": "inspect"})
         self.assertIn("ignored an unrelated url", output)
+
+    async def test_browser_fill_value_is_redacted_from_tool_output(self):
+        class BrowserSession:
+            async def call_tool(self, _name, arguments, **_kwargs):
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"text": arguments["value"]})
+
+        tool = {"parameters": {"type": "object", "properties": {
+            "action": {"type": "string"}, "interaction": {"type": "string"},
+            "target": {"type": "object"}, "value": {"type": "string"}},
+            "required": ["action"]}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        with tempfile.TemporaryDirectory() as directory:
+            screen = io.StringIO()
+            with contextlib.redirect_stdout(screen):
+                output = await execute_tool(BrowserSession(), "browser", {
+                    "action": "interact", "interaction": "fill",
+                    "target": {"ref": "password-ref"}, "value": "private-password"},
+                    5, {"browser": tool}, policy, None, ResultStore(),
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertNotIn("private-password", screen.getvalue() + output)
+
+    async def test_redaction_keeps_error_status_for_short_fill_value(self):
+        class BrowserSession:
+            async def call_tool(self, _name, arguments, **_kwargs):
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"error": arguments["value"]})
+
+        tool = {"parameters": {"type": "object", "properties": {
+            "action": {"type": "string"}, "interaction": {"type": "string"},
+            "target": {"type": "object"}, "value": {"type": "string"}},
+            "required": ["action"]}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        with tempfile.TemporaryDirectory() as directory:
+            with contextlib.redirect_stdout(io.StringIO()):
+                output = await execute_tool(BrowserSession(), "browser", {
+                    "action": "interact", "interaction": "fill",
+                    "target": {"ref": "password-ref"}, "value": "E"},
+                    5, {"browser": tool}, policy, None, ResultStore(),
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertTrue(json.loads(output)["text"].startswith("ERROR: "))
 
     async def test_repeated_inspect_stops_without_another_burp_call(self):
         class BrowserOllama:
