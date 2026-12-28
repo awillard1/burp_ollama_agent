@@ -53,9 +53,16 @@ async def run_wizard(session, tool_map, policy, adapter, timeout, call,
                 break
             except ValueError:
                 show("Enter a full http:// or https:// URL already in Burp scope.")
-        await call("browser", {"action": "start", "url": url})
-        show("The agent browser is open. Sign in there if needed, then return control "
-             "to the agent. Burp checks the URL against project scope.")
+        try:
+            await call("browser", {"action": "start", "url": url})
+            show("The agent browser is open.")
+        except ValueError as exc:
+            if "this session already owns a browser session" not in str(exc).lower():
+                raise
+            show("This MCP session already has an agent browser. Reusing its tab.")
+            await call("browser", {"action": "navigate", "url": url})
+        show("Sign in there if needed, then return control to the agent. "
+             "Burp checks the URL against project scope.")
         if "browser_dom_invader_read" in tool_map and policy.rules.get(
                 "browser_dom_invader_read") == "read":
             show("DOM Invader can now be initialized for this agent tab.")
