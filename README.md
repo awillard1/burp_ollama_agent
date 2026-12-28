@@ -155,6 +155,20 @@ the loaded page is instrumented. Use `/browser-tools` and `/schema browser`
 to check the tools and arguments advertised by your Burp version. If a call
 fails, the agent prints Burp's exact error without guessing a menu path.
 
+If Burp says **"This session already owns a browser session"**, the agent and
+wizard reuse that session and navigate its tab to your requested URL. To
+inspect or navigate it directly, use:
+
+```text
+/call browser {"action":"inspect"}
+/call browser {"action":"navigate","url":"http://localhost:81/login.php"}
+```
+
+Burp may refuse navigation to another origin or an out-of-scope URL. The
+agent will show that refusal and will not close an existing browser or discard
+its login state automatically. Only use `browser` action `close` when you
+intend to discard that agent session and start a fresh one.
+
 ## Connection refused on Windows
 
 
