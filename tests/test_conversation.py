@@ -5,7 +5,8 @@ import tempfile
 from types import SimpleNamespace
 
 from agent_core import ResultStore, normalized_origin
-from burp_ollama_agent import browser_session_tools, converse, result_text
+from burp_ollama_agent import (browser_session_tools, browser_state_note,
+                              converse, execute_tool, result_text)
 from evidence import EvidenceStore
 from workflow import AuditJournal, ToolPolicy
 
@@ -48,6 +49,124 @@ class Session:
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_relative_browser_url_uses_selected_tab(self):
+        class BrowserSession:
+            async def call_tool(self, _name, arguments, **_kwargs):
+                self.arguments = arguments
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"text": "Navigation requested"})
+
+        tool = {"parameters": {"type": "object", "properties": {
+            "action": {"type": "string"}, "url": {"type": "string"}},
+            "required": ["action"]}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        policy.allowed_origins.add(normalized_origin("http://localhost:81"))
+        policy.browser_current_url = "http://localhost:81/"
+        policy.browser_target_origin = normalized_origin("http://localhost:81")
+        session = BrowserSession()
+        with tempfile.TemporaryDirectory() as directory:
+            await execute_tool(session, "browser", {"action": "navigate",
+                               "url": "/login.php"}, 5, {"browser": tool}, policy,
+                               None, ResultStore(), AuditJournal(directory + "/audit.jsonl"))
+        self.assertEqual(session.arguments["url"], "http://localhost:81/login.php")
+
+    async def test_browser_state_note_excludes_query_values(self):
+        policy = ToolPolicy()
+        policy.browser_target_origin = normalized_origin("http://localhost:81")
+        policy.browser_current_url = "http://localhost:81/login.php?token=secret"
+        note = browser_state_note(policy)
+        self.assertIn("http://localhost:81/login.php", note)
+        self.assertNotIn("secret", note)
+
+    async def test_model_cross_origin_navigation_inspects_selected_tab(self):
+        class BrowserOllama:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, **_kwargs):
+                self.calls += 1
+                return SimpleNamespace(message=(Message(calls=[("browser", {
+                    "action": "navigate", "url": "http://other.example/"})])
+                    if self.calls == 1 else Message("Current page inspected.")))
+
+        class BrowserSession:
+            actions = []
+
+            async def call_tool(self, _name, arguments, **_kwargs):
+                self.actions.append(arguments["action"])
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"text": "login page"})
+
+        tool = {"type": "function", "function": {"name": "browser",
+            "description": "Burp browser", "parameters": {"type": "object",
+            "properties": {"action": {"type": "string"}, "url": {"type": "string"}},
+            "required": ["action"]}}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        policy.browser_current_url = "http://localhost:81/login.php"
+        policy.browser_target_origin = normalized_origin("http://localhost:81")
+        session = BrowserSession()
+        ollama = BrowserOllama()
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                await converse(session, ollama, "test",
+                    [{"role": "system", "content": "rules"},
+                     {"role": "user", "content": "log in"}], [tool], None,
+                    8, 4, 10, 10, None, ResultStore(), policy, None,
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertEqual(session.actions, ["inspect"])
+        self.assertEqual(ollama.calls, 2)
+        self.assertIn("Inspecting the existing selected tab", output.getvalue())
+
+    async def test_burp_scope_rejection_keeps_existing_tab(self):
+        class BrowserOllama:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, **_kwargs):
+                self.calls += 1
+                return SimpleNamespace(message=(Message(calls=[("browser", {
+                    "action": "navigate", "url": "http://localhost:81/blocked"})])
+                    if self.calls == 1 else Message("Current page inspected.")))
+
+        class BrowserSession:
+            def __init__(self):
+                self.actions = []
+
+            async def call_tool(self, _name, arguments, **_kwargs):
+                self.actions.append(arguments["action"])
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content=({"error": "The URL is outside Burp's current target scope."}
+                        if arguments["action"] == "navigate" else
+                        {"text": "current login page"}))
+
+        tool = {"type": "function", "function": {"name": "browser",
+            "description": "Burp browser", "parameters": {"type": "object",
+            "properties": {"action": {"type": "string"}, "url": {"type": "string"}},
+            "required": ["action"]}}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        policy.require_burp_scope = True
+        policy.burp_enforces_scope = True
+        policy.browser_current_url = "http://localhost:81/login.php"
+        policy.browser_target_origin = normalized_origin("http://localhost:81")
+        session = BrowserSession()
+        ollama = BrowserOllama()
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                await converse(session, ollama, "test",
+                    [{"role": "system", "content": "rules"},
+                     {"role": "user", "content": "log in"}], [tool], None,
+                    8, 4, 10, 10, None, ResultStore(), policy, None,
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertEqual(session.actions, ["navigate", "inspect"])
+        self.assertEqual(ollama.calls, 2)
+        self.assertEqual(policy.browser_current_url, "http://localhost:81/login.php")
+        self.assertIn("project scope is unchanged", output.getvalue())
+
     async def test_existing_agent_browser_is_reused_after_start_refusal(self):
         class BrowserOllama:
             def __init__(self):
