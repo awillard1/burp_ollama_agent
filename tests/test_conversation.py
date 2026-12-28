@@ -49,6 +49,71 @@ class Session:
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_wrapper_does_not_duplicate_browser_snapshot(self):
+        snapshot = '{"count":2,"targets":[]}'
+        result = SimpleNamespace(is_error=False,
+            content=[SimpleNamespace(type="text", text=snapshot)],
+            structured_content={"text": snapshot})
+        output = result_text(result)
+        self.assertEqual(output.count('"count"'), 1)
+
+    async def test_irrelevant_url_is_removed_from_current_tab_inspect(self):
+        class BrowserSession:
+            async def call_tool(self, _name, arguments, **_kwargs):
+                self.arguments = arguments
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"text": "current login page"})
+
+        tool = {"parameters": {"type": "object", "properties": {
+            "action": {"type": "string"}, "url": {"type": "string"}},
+            "required": ["action"]}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        policy.browser_current_url = "http://localhost:81/login.php"
+        policy.browser_target_origin = normalized_origin("http://localhost:81")
+        session = BrowserSession()
+        with tempfile.TemporaryDirectory() as directory:
+            output = await execute_tool(session, "browser", {"action": "inspect",
+                "url": "not-an-absolute-url"}, 5, {"browser": tool}, policy,
+                None, ResultStore(), AuditJournal(directory + "/audit.jsonl"))
+        self.assertEqual(session.arguments, {"action": "inspect"})
+        self.assertIn("ignored an unrelated url", output)
+
+    async def test_repeated_inspect_stops_without_another_burp_call(self):
+        class BrowserOllama:
+            async def chat(self, **_kwargs):
+                return SimpleNamespace(message=Message(calls=[("browser", {
+                    "action": "inspect", "url": "http://localhost:81/login.php"})]))
+
+        class BrowserSession:
+            def __init__(self):
+                self.calls = 0
+
+            async def call_tool(self, _name, arguments, **_kwargs):
+                self.calls += 1
+                return SimpleNamespace(is_error=False, content=[],
+                    structured_content={"text": '{"count":2,"targets":[]}'})
+
+        tool = {"type": "function", "function": {"name": "browser",
+            "description": "Burp browser", "parameters": {"type": "object",
+            "properties": {"action": {"type": "string"}, "url": {"type": "string"}},
+            "required": ["action"]}}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        policy.browser_current_url = "http://localhost:81/login.php"
+        policy.browser_target_origin = normalized_origin("http://localhost:81")
+        session = BrowserSession()
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                await converse(session, BrowserOllama(), "test",
+                    [{"role": "system", "content": "rules"},
+                     {"role": "user", "content": "log in"}], [tool], None,
+                    8, 6, 10, 10, None, ResultStore(), policy, None,
+                    AuditJournal(directory + "/audit.jsonl"))
+        self.assertEqual(session.calls, 2)
+        self.assertIn("repeated the same inspection", output.getvalue())
+
     async def test_relative_browser_url_uses_selected_tab(self):
         class BrowserSession:
             async def call_tool(self, _name, arguments, **_kwargs):
