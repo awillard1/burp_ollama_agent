@@ -78,6 +78,9 @@ Do not infer why a Burp tool failed from an open browser window or a failed
 session lookup. Do not invent Burp menu paths or setup steps. If a tool fails,
 report its exact error and say what remains unverified. Ask for the tool schema
 or Burp version when a product-specific instruction is needed.
+Do not treat a possible SQL injection or other weakness as a finding until
+responses and controls support it. An open agent browser should be reused;
+do not close it merely because a fresh browser start was refused.
 """
 
 
@@ -270,6 +273,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
         burp_failure = None
         burp_failure_text = ""
         burp_success = False
+        browser_recovery_attempted = False
         selected_names = {tool["function"]["name"] for tool in selected}
         for call in message.tool_calls:
             name = call.function.name
@@ -355,6 +359,23 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                         tool_text = json.loads(content).get("text", "")
                     except (ValueError, TypeError, AttributeError):
                         tool_text = content
+                    if (name == "browser" and args.get("action") == "start" and
+                            isinstance(args.get("url"), str) and calls < max_calls and
+                            "this session already owns a browser session" in
+                            str(tool_text).lower()):
+                        print("Agent: Burp already has this session's browser. "
+                              "Navigating its existing tab to the requested URL.")
+                        browser_recovery_attempted = True
+                        calls += 1
+                        navigate_result = await execute_tool(
+                            session, "browser", {"action": "navigate", "url": args["url"]},
+                            burp_timeout, tool_map, policy, auth_profile, results, journal)
+                        navigate_text = json.loads(navigate_result).get("text", "")
+                        content = json.dumps({"start_error": tool_text,
+                                              "recovery": "Navigated existing session tab",
+                                              "navigate_result": json.loads(navigate_result)},
+                                             ensure_ascii=False)
+                        tool_text = navigate_text
                     if str(tool_text).startswith(("ERROR:", "WARNING:")):
                         burp_failure = name
                         burp_failure_text = str(tool_text)
@@ -399,6 +420,11 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                     print("No obvious session-start tool was identified by name. "
                           "Inspect the advertised browser tools with /browser-tools; "
                           "the agent cannot infer how to initialize a session.")
+            elif burp_failure == "browser" and browser_recovery_attempted:
+                print("Agent: The existing browser could not navigate to that URL. "
+                      "Burp's origin and scope rules still apply. Inspect the existing tab "
+                      "with /call browser {\"action\":\"inspect\"}; close it only if "
+                      "you intentionally want to discard that session before starting a new one.")
             else:
                 print("Agent: Burp tool " + burp_failure + " failed. Its exact response is shown "
                       "above; no browser state or Burp menu path can be inferred from it. "
@@ -524,9 +550,13 @@ async def main():
                 browser_note = ""
                 if (policy.rules.get("browser") == "browser" and
                         "browser_dom_invader_read" in tool_map):
-                    browser_note = ("\nFor DOM Invader, first call browser with "
-                                    "{\"action\":\"start\",\"url\":\"<authorized in-scope URL>\"} "
-                                    "to create this MCP session's agent tab. Then call "
+                    browser_note = ("\nFor browser-assisted tasks, use the existing "
+                                    "MCP session's agent tab when one is open. Inspect it first "
+                                    "when its state is unknown. If Burp reports no browser session, "
+                                    "call browser action=start with an authorized in-scope URL. "
+                                    "If Burp reports that this session already owns a browser, "
+                                    "navigate the existing tab to the requested URL; do not close "
+                                    "it merely to start again. For DOM Invader, call "
                                     "browser_dom_invader_read with command tasks.list. "
                                     "The first DOM Invader call starts instrumentation; "
                                     "navigate or reload afterward before reading findings. "
