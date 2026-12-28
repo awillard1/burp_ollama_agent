@@ -74,6 +74,8 @@ For every security finding, cite result IDs and explain the observed response si
 Call it a hypothesis unless a matching control comparison supports it; only an
 operator can mark a finding confirmed. Never infer authentication merely from a
 historical Cookie header: the live authentication probe must pass.
+If a submitted browser login leaves the login form visible, treat that browser
+as unauthenticated. Do not retry credentials without operator input.
 Do not infer why a Burp tool failed from an open browser window or a failed
 session lookup. Do not invent Burp menu paths or setup steps. If a tool fails,
 report its exact error and say what remains unverified. Ask for the tool schema
@@ -139,11 +141,19 @@ def browser_state_note(policy):
     current = policy.browser_current_url or origin
     parsed = urlsplit(current)
     page = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
+    auth_status = getattr(policy, "browser_auth_status", "unknown")
+    auth_note = (
+        " The last login submission left the login form visible; authentication "
+        "is not verified. Do not retry credentials without operator input."
+        if auth_status == "login_form_remains" else
+        " A browser login was submitted, but account identity is not verified."
+        if auth_status == "unverified" else
+        " Browser authentication has not been verified in this CLI session.")
     return ("\n[Agent browser state] An agent tab is already selected at " + page +
             ". The operator selected " + origin +
             ". Inspect the current page before interacting. Resolve relative links "
             "against this tab; do not invent another origin or change Burp scope. "
-            "Use browser action=interact with inspected refs for login fields.")
+            "Use browser action=interact with inspected refs for login fields." + auth_note)
 
 
 def compact_schema(value, key=None):
@@ -285,9 +295,12 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
     if name == "browser" and not content.startswith(("ERROR:", "WARNING:")):
         action = arguments.get("action")
         if action in ("start", "navigate") and isinstance(arguments.get("url"), str):
+            target_origin = normalized_origin(arguments["url"])
+            if action == "start" or policy.browser_target_origin != target_origin:
+                policy.browser_auth_status = "unknown"
             policy.browser_current_url = arguments["url"]
             if operator_initiated or policy.browser_target_origin is None:
-                policy.browser_target_origin = normalized_origin(arguments["url"])
+                policy.browser_target_origin = target_origin
         elif action == "allow_origin":
             policy.browser_allowed_origins.update(
                 normalized_origin(url) for url in arguments.get("urls", []))
@@ -295,6 +308,7 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
             policy.browser_current_url = None
             policy.browser_target_origin = None
             policy.browser_allowed_origins.clear()
+            policy.browser_auth_status = "unknown"
     auth_warning = (auth_profile.assess_active_response(result)
                     if origin is not None and auth_profile and policy.rules.get(name) == "send"
                     else None)
@@ -584,6 +598,11 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                 print("Agent: Burp rejected the model's browser interaction before "
                       "the login action ran. Use /browser-login for a guided form login "
                       "with numbered field choices and a hidden password prompt.")
+            elif (burp_failure == "browser" and
+                    "no element matched the locator" in burp_failure_text.lower()):
+                print("Agent: No input was dispatched for that locator. Inspect the "
+                      "current page for fresh refs or a unique selector before trying "
+                      "a different action; do not repeat the same click or fill blindly.")
             elif burp_failure == "browser" and browser_recovery_attempted:
                 print("Agent: The existing browser could not navigate to that URL. "
                       "Burp's origin and scope rules still apply. Inspect the existing tab "
@@ -747,12 +766,21 @@ async def main():
                         auth_profile = result.profile
                         selected_history = result.history
                         signed_out_control = result.signed_out_control
+                    if result.browser_login_status is not None:
+                        policy.browser_auth_status = result.browser_login_status
+
+                def wizard_error(exc):
+                    if isinstance(exc, ValidationError):
+                        return "Browser arguments did not match the advertised schema"
+                    if isinstance(exc, ValueError):
+                        return redact(str(exc))[:500]
+                    return type(exc).__name__
 
                 if not args.no_wizard:
                     try:
                         await wizard()
                     except Exception as exc:
-                        print("Wizard could not finish: " + str(exc) +
+                        print("Wizard could not finish: " + wizard_error(exc) +
                               ". You can retry with /wizard or continue in chat.")
                 while True:
                     try:
@@ -769,13 +797,10 @@ async def main():
                                   "Use /schema browser to inspect it.")
                         else:
                             try:
-                                await run_browser_login(wizard_call)
+                                policy.browser_auth_status = "unverified"
+                                policy.browser_auth_status = await run_browser_login(wizard_call)
                             except Exception as exc:
-                                detail = ("Browser arguments did not match the advertised schema"
-                                          if isinstance(exc, ValidationError) else
-                                          str(exc)[:500] if isinstance(exc, ValueError) else
-                                          type(exc).__name__)
-                                print("Guided login stopped: " + detail)
+                                print("Guided login stopped: " + wizard_error(exc))
                         continue
                     if prompt == "/wizard":
                         if adapter is None:
@@ -785,7 +810,7 @@ async def main():
                         try:
                             await wizard()
                         except Exception as exc:
-                            print("Wizard could not finish: " + str(exc) +
+                            print("Wizard could not finish: " + wizard_error(exc) +
                                   ". Try /setup for details.")
                         continue
                     if prompt == "/tools":
@@ -1239,6 +1264,9 @@ async def main():
                     print("Tools sent to Ollama: " + ", ".join(
                         tool["function"]["name"] for tool in selected))
                     messages.append({"role": "user", "content": prompt})
+                    if policy.browser_auth_status == "login_form_remains":
+                        print("Browser login is not verified: the login form remained "
+                              "after submission. Continuing browser work as unauthenticated.")
                     try:
                         await converse(session, ollama, model, messages, tools, use_pattern,
                                        args.max_model_tools, args.max_tool_calls,
