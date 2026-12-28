@@ -176,6 +176,16 @@ different origin or Burp rejects a path, the agent keeps Burp scope unchanged
 and inspects the selected tab so the task can continue. Direct operator
 `/call browser ...` navigation can select a different in-scope origin.
 
+`browser` actions such as `inspect` and `interact` always use the current tab.
+If a model unnecessarily adds `url` to one of those actions, the client drops
+that field and reports what it did. Repeated identical inspections stop after
+two results, with a prompt to inspect a specific selector or use a model with
+more reliable tool calling. To distinguish unnamed login fields directly:
+
+```text
+/call browser {"action":"inspect","selector":"input","all_matches":true}
+```
+
 ## Connection refused on Windows
 
 
