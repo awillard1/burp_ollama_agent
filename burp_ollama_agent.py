@@ -21,7 +21,7 @@ from burp_adapter import BurpAdapter, auto_discover_adapter, configure_adapter, 
 from burp_scope import BurpScope
 from evidence import EvidenceStore
 from session_guide import guide_session, without_credentials
-from setup_wizard import run_wizard
+from setup_wizard import browser_login_supported, run_browser_login, run_wizard
 from discovery_store import DiscoveryStore, js_routes, surface_from_record
 from discovery_engine import compare_roles, paired_query_check, run_workflow
 
@@ -220,13 +220,22 @@ def result_text(result):
                   + ("\n".join(parts) or "[empty result]"))
 
 
-async def call_burp(session, name, arguments, timeout):
+async def call_burp(session, name, arguments, timeout, sensitive_values=()):
     print(f"Calling Burp tool: {name} ...", flush=True)
     result = await asyncio.wait_for(
         session.call_tool(name, arguments=arguments, read_timeout_seconds=timeout),
         timeout=timeout + 5,
     )
     content = result_text(result)
+    status_prefix = next((prefix for prefix in ("ERROR: ", "WARNING: ")
+                          if content.startswith(prefix)), "")
+    if status_prefix:
+        content = content[len(status_prefix):]
+    for value in sensitive_values:
+        if isinstance(value, str) and value:
+            content = content.replace(value, "[REDACTED]")
+            content = content.replace(json.dumps(value)[1:-1], "[REDACTED]")
+    content = status_prefix + content
     print(content[:4000] + ("\n[output truncated on screen]" if len(content) > 4000 else ""), flush=True)
     return content, result
 
@@ -264,7 +273,13 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
         await policy.authorize(session, timeout, auth_profile.probe_tool,
                                auth_profile.probe_args, auth_profile)
         await asyncio.wait_for(auth_profile.verify(session, timeout, policy), timeout + 5)
-    content, result = await call_burp(session, name, arguments, timeout)
+    hidden_values = ()
+    if (name == "browser" and arguments.get("action") == "interact" and
+            arguments.get("interaction") == "fill" and
+            isinstance(arguments.get("value"), str)):
+        hidden_values = (arguments["value"],)
+    content, result = await call_burp(session, name, arguments, timeout,
+                                      sensitive_values=hidden_values)
     if ignored_browser_url and not content.startswith(("ERROR:", "WARNING:")):
         content = "Browser used the current tab; ignored an unrelated url argument.\n" + content
     if name == "browser" and not content.startswith(("ERROR:", "WARNING:")):
@@ -563,6 +578,12 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                 print("Agent: The model repeated the same inspection without a page "
                       "change. The current tab remains open. Inspect a specific form "
                       "selector or choose a model with more reliable tool calling.")
+            elif (burp_failure == "browser" and
+                    "browser_interact" in burp_failure_text.lower() and
+                    "missing required field 'action'" in burp_failure_text.lower()):
+                print("Agent: Burp rejected the model's browser interaction before "
+                      "the login action ran. Use /browser-login for a guided form login "
+                      "with numbered field choices and a hidden password prompt.")
             elif burp_failure == "browser" and browser_recovery_attempted:
                 print("Agent: The existing browser could not navigate to that URL. "
                       "Burp's origin and scope rules still apply. Inspect the existing tab "
@@ -716,6 +737,7 @@ async def main():
                     preview = json.loads(output)["text"]
                     if preview.startswith(("ERROR:", "WARNING:")):
                         raise ValueError(preview[:500])
+                    return preview
 
                 async def wizard():
                     nonlocal auth_profile, selected_history, signed_out_control
@@ -740,6 +762,21 @@ async def main():
                         break
                     if prompt == "/quit":
                         break
+                    if prompt == "/browser-login":
+                        if not browser_login_supported(tool_map):
+                            print("This Burp browser schema does not advertise the "
+                                  "interaction fields needed for guided login. "
+                                  "Use /schema browser to inspect it.")
+                        else:
+                            try:
+                                await run_browser_login(wizard_call)
+                            except Exception as exc:
+                                detail = ("Browser arguments did not match the advertised schema"
+                                          if isinstance(exc, ValidationError) else
+                                          str(exc)[:500] if isinstance(exc, ValueError) else
+                                          type(exc).__name__)
+                                print("Guided login stopped: " + detail)
+                        continue
                     if prompt == "/wizard":
                         if adapter is None:
                             adapter, adapter_status = await auto_discover_adapter(
