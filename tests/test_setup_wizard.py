@@ -8,6 +8,26 @@ from workflow import ToolPolicy
 
 
 class WizardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wizard_returns_unverified_browser_login_state(self):
+        schema = {"browser": {"parameters": {"properties": {
+            "action": {"enum": ["start", "inspect", "interact"]},
+            "interaction": {"enum": ["fill", "click"]},
+            "target": {"type": "object"}}}}}
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        answers = iter(["1", "http://localhost:81/", "1"])
+
+        async def call(_name, _arguments):
+            return "ok"
+
+        async def login(_call, ask, show):
+            return "login_form_remains"
+
+        with patch("setup_wizard.run_browser_login", login):
+            result = await run_wizard(None, schema, policy, None, 5, call,
+                                      ask=lambda _: next(answers), show=lambda _: None)
+        self.assertEqual(result.browser_login_status, "login_form_remains")
+
     async def test_guided_browser_login_uses_inspected_refs(self):
         schema = {"browser": {"parameters": {"properties": {
             "action": {"enum": ["start", "inspect", "interact"]},
@@ -23,17 +43,19 @@ class WizardTests(unittest.IsolatedAsyncioTestCase):
             calls.append((name, arguments))
             return snapshot if arguments["action"] == "inspect" else "ok"
 
-        answers = iter(["1", "1", "test-user"])
+        answers = iter(["1", "test-user"])
         shown = []
-        await run_browser_login(call, ask=lambda _: next(answers),
-                                secret_ask=lambda _: "private-password",
-                                show=shown.append)
+        status = await run_browser_login(call, ask=lambda _: next(answers),
+                                         secret_ask=lambda _: "private-password",
+                                         show=shown.append)
         self.assertEqual([item[1]["action"] for item in calls],
                          ["inspect", "interact", "interact", "interact", "inspect"])
         self.assertEqual(calls[1][1]["target"]["ref"], "user-ref")
         self.assertEqual(calls[2][1]["target"]["ref"], "pass-ref")
         self.assertEqual(calls[3][1]["target"]["ref"], "button-ref")
         self.assertNotIn("private-password", " ".join(shown))
+        self.assertEqual(status, "login_form_remains")
+        self.assertIn("not verified", " ".join(shown))
 
     async def test_browser_path_reuses_existing_session(self):
         policy = ToolPolicy()
