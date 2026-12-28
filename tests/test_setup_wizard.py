@@ -8,6 +8,23 @@ from workflow import ToolPolicy
 
 
 class WizardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_browser_path_reuses_existing_session(self):
+        policy = ToolPolicy()
+        policy.rules["browser"] = "browser"
+        answers = iter(["1", "http://localhost:81/login.php"])
+        calls = []
+
+        async def call(name, arguments):
+            calls.append((name, arguments))
+            if arguments["action"] == "start":
+                raise ValueError("This session already owns a browser session. "
+                                 "Close it before starting another.")
+
+        await run_wizard(None, {"browser": {}}, policy, None, 5, call,
+                         ask=lambda _: next(answers), show=lambda _: None)
+        self.assertEqual([item[1]["action"] for item in calls], ["start", "navigate"])
+        self.assertEqual(calls[-1][1]["url"], "http://localhost:81/login.php")
+
     async def test_browser_path_collects_url_and_initializes_dom_invader(self):
         policy = ToolPolicy()
         policy.rules.update({"browser": "browser", "browser_dom_invader_read": "read"})
