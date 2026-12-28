@@ -127,6 +127,22 @@ def browser_session_tools(tools):
     return candidates
 
 
+def browser_state_note(policy):
+    """Give the model the operator-selected browser target without query values."""
+    if policy.browser_target_origin is None:
+        return ""
+    scheme, host, port = policy.browser_target_origin
+    origin = f"{scheme}://{host}:{port}"
+    current = policy.browser_current_url or origin
+    parsed = urlsplit(current)
+    page = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
+    return ("\n[Agent browser state] An agent tab is already selected at " + page +
+            ". The operator selected " + origin +
+            ". Inspect the current page before interacting. Resolve relative links "
+            "against this tab; do not invent another origin or change Burp scope. "
+            "Use browser action=interact with inspected refs for login fields.")
+
+
 def compact_schema(value, key=None):
     if isinstance(value, dict):
         return {
@@ -202,11 +218,22 @@ async def call_burp(session, name, arguments, timeout):
 
 
 async def execute_tool(session, name, arguments, timeout, tool_map, policy,
-                       auth_profile, results, journal):
+                       auth_profile, results, journal, operator_initiated=False):
+    if name == "browser" and arguments.get("action") in ("start", "navigate"):
+        value = arguments.get("url")
+        if isinstance(value, str):
+            value = value.strip()
+            if not urlsplit(value).scheme and not value.startswith("//"):
+                if policy.browser_current_url is None:
+                    raise ScopeError("Relative browser URL has no known base; "
+                                     "enter a full in-scope URL with /wizard")
+                value = urljoin(policy.browser_current_url, value)
+            arguments = dict(arguments, url=value)
     if auth_profile is not None and policy.rules.get(name) == "send":
         arguments = auth_profile.prepare_outbound(arguments)
     validate(arguments, tool_map[name]["parameters"])
-    origin = await policy.authorize(session, timeout, name, arguments, auth_profile)
+    origin = await policy.authorize(session, timeout, name, arguments, auth_profile,
+                                    browser_operator=operator_initiated)
     if origin is not None and auth_profile is not None and policy.rules.get(name) == "send":
         if policy.rules.get(auth_profile.probe_tool) != "send":
             raise ValueError("Authentication probe tool must be classified as send")
@@ -217,6 +244,19 @@ async def execute_tool(session, name, arguments, timeout, tool_map, policy,
                                auth_profile.probe_args, auth_profile)
         await asyncio.wait_for(auth_profile.verify(session, timeout, policy), timeout + 5)
     content, result = await call_burp(session, name, arguments, timeout)
+    if name == "browser" and not content.startswith(("ERROR:", "WARNING:")):
+        action = arguments.get("action")
+        if action in ("start", "navigate") and isinstance(arguments.get("url"), str):
+            policy.browser_current_url = arguments["url"]
+            if operator_initiated or policy.browser_target_origin is None:
+                policy.browser_target_origin = normalized_origin(arguments["url"])
+        elif action == "allow_origin":
+            policy.browser_allowed_origins.update(
+                normalized_origin(url) for url in arguments.get("urls", []))
+        elif action == "close":
+            policy.browser_current_url = None
+            policy.browser_target_origin = None
+            policy.browser_allowed_origins.clear()
     auth_warning = (auth_profile.assess_active_response(result)
                     if origin is not None and auth_profile and policy.rules.get(name) == "send"
                     else None)
@@ -236,6 +276,7 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                    policy, auth_profile, journal, adapter=None, selected_history=None,
                    control=None, evidence_store=None):
     calls = 0
+    browser_recoveries = 0
     pinned = ()
     rounds = 0
     while True:
@@ -253,7 +294,9 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                                       max_chars=min(12000, max(3000, (num_ctx or 8192) * 3 // 2)),
                                       pinned=pinned)
         pinned = ()
-        chat_args = {"model": model, "messages": messages,
+        chat_messages = [dict(messages[0], content=str(messages[0].get("content") or "")
+                              + browser_state_note(policy))] + messages[1:]
+        chat_args = {"model": model, "messages": chat_messages,
                      "tools": ([] if calls >= max_calls else
                                [SEARCH_TOOL, RESULT_TOOL, FINDING_TOOL]
                                + ([INSPECT_HISTORY_TOOL, REPLAY_HISTORY_TOOL] if adapter else [])
@@ -376,6 +419,21 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                                               "navigate_result": json.loads(navigate_result)},
                                              ensure_ascii=False)
                         tool_text = navigate_text
+                    if (name == "browser" and browser_recoveries < 2 and
+                            policy.browser_current_url and calls < max_calls and
+                            "outside burp's current target scope" in str(tool_text).lower()):
+                        print("Agent: Burp rejected the model's URL. Inspecting the "
+                              "existing in-scope tab; project scope is unchanged.")
+                        browser_recoveries += 1
+                        calls += 1
+                        inspected = await execute_tool(
+                            session, "browser", {"action": "inspect"}, burp_timeout,
+                            tool_map, policy, auth_profile, results, journal)
+                        inspected_text = json.loads(inspected).get("text", "")
+                        content = json.dumps({"blocked_url_error": tool_text,
+                                              "current_tab": json.loads(inspected)},
+                                             ensure_ascii=False)
+                        tool_text = inspected_text
                     if str(tool_text).startswith(("ERROR:", "WARNING:")):
                         burp_failure = name
                         burp_failure_text = str(tool_text)
@@ -385,7 +443,13 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                 content = f"ERROR: Burp tool {name} timed out after {burp_timeout} seconds."
                 print(content, flush=True)
             except Exception as exc:
-                content = f"ERROR calling Burp tool {name}: {exc}"
+                if isinstance(exc, ValidationError):
+                    detail = "Arguments do not match the tool schema"
+                elif isinstance(exc, (ScopeError, AuthError, PolicyError)):
+                    detail = str(exc)
+                else:
+                    detail = type(exc).__name__
+                content = f"ERROR calling Burp tool {name}: {detail}"
                 print(content, flush=True)
                 kind = ("scope" if isinstance(exc, ScopeError) else
                         "auth" if isinstance(exc, AuthError) else
@@ -393,9 +457,35 @@ async def converse(session, ollama, model, messages, all_tools, pattern, max_mod
                         "schema" if isinstance(exc, ValidationError) else "other")
                 journal.record("blocked_tool_call", tool=name, status="error",
                                error_kind=kind)
+                if (name == "browser" and name in selected_names and
+                        isinstance(exc, (ScopeError, PolicyError, ValidationError)) and
+                        policy.browser_current_url and browser_recoveries < 2 and
+                        calls < max_calls):
+                    try:
+                        print("Agent: The model's browser arguments were rejected. "
+                              "Inspecting the existing selected tab instead.")
+                        browser_recoveries += 1
+                        calls += 1
+                        tool_map = {t["function"]["name"]: t["function"] for t in all_tools}
+                        inspected = await execute_tool(
+                            session, "browser", {"action": "inspect"}, burp_timeout,
+                            tool_map, policy, auth_profile, results, journal)
+                        inspected_text = json.loads(inspected).get("text", "")
+                        if not str(inspected_text).startswith(("ERROR:", "WARNING:")):
+                            content = json.dumps({"blocked_call": detail,
+                                                  "current_tab": json.loads(inspected)},
+                                                 ensure_ascii=False)
+                            burp_success = True
+                            burp_failure = None
+                        else:
+                            burp_failure = name
+                            burp_failure_text = str(inspected_text)
+                    except Exception:
+                        pass
                 if name in selected_names:
-                    burp_failure = name
-                    burp_failure_text = str(exc)
+                    if not burp_success:
+                        burp_failure = name
+                        burp_failure_text = detail
             messages.append({"role": "tool", "tool_name": name, "content": content})
         if burp_failure and not burp_success:
             if (burp_failure.startswith("browser_") and
@@ -568,7 +658,8 @@ async def main():
 
                 async def wizard_call(name, arguments):
                     output = await execute_tool(session, name, arguments, args.burp_timeout,
-                                                tool_map, policy, None, results, journal)
+                                                tool_map, policy, None, results, journal,
+                                                operator_initiated=True)
                     preview = json.loads(output)["text"]
                     if preview.startswith(("ERROR:", "WARNING:")):
                         raise ValueError(preview[:500])
@@ -613,6 +704,10 @@ async def main():
                         continue
                     if prompt == "/browser-tools":
                         print(json.dumps(browser_session_tools(tools), indent=2))
+                        continue
+                    if prompt == "/browser-state":
+                        print(browser_state_note(policy).strip()
+                              or "No agent browser target has been selected in this CLI session.")
                         continue
                     if prompt == "/setup":
                         if adapter is None:
@@ -1032,7 +1127,7 @@ async def main():
                                 raise ValueError("Arguments must be a JSON object")
                             await execute_tool(session, name, arguments, args.burp_timeout,
                                                tool_map, policy, auth_profile,
-                                               results, journal)
+                                               results, journal, operator_initiated=True)
                         except (ValueError, json.JSONDecodeError) as exc:
                             print(f"Invalid arguments: {exc}. Use /schema {name} to see required fields.")
                         except asyncio.TimeoutError:
