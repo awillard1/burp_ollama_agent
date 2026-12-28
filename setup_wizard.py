@@ -1,5 +1,7 @@
 """Small task-first setup wizard; Burp remains the source of scope and sessions."""
 
+import getpass
+import json
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -15,6 +17,14 @@ class WizardResult:
     signed_out_control: object = None
 
 
+def browser_login_supported(tool_map):
+    schema = tool_map.get("browser", {}).get("parameters", {})
+    fields = schema.get("properties", {})
+    return ("interact" in fields.get("action", {}).get("enum", []) and
+            {"fill", "click"} <= set(fields.get("interaction", {}).get("enum", [])) and
+            "target" in fields)
+
+
 def _choose(ask, show, choices):
     for index, label in enumerate(choices, 1):
         show(f"  {index}. {label}")
@@ -23,6 +33,50 @@ def _choose(ask, show, choices):
         if answer.isdigit() and 1 <= int(answer) <= len(choices):
             return int(answer) - 1
         show("Enter one of the numbers shown above.")
+
+
+async def run_browser_login(call, ask=input, secret_ask=getpass.getpass, show=print):
+    """Fill an inspected login form without asking the model to invent refs."""
+    snapshot = await call("browser", {"action": "inspect"})
+    try:
+        targets = json.loads(snapshot)["targets"]
+    except (ValueError, TypeError, KeyError):
+        raise ValueError("Browser inspection did not return form controls")
+    fields = [item for item in targets if item.get("role") == "textbox" and
+              isinstance(item.get("ref"), str)]
+    buttons = [item for item in targets if item.get("role") == "button" and
+               isinstance(item.get("ref"), str)]
+    if len(fields) < 2 or not buttons:
+        raise ValueError("The current page has no unambiguous two-field login form")
+    show("Choose the username field from the current page:")
+    username_field = fields[_choose(ask, show, [
+        item.get("name") or f"Unnamed field {index}" for index, item in
+        enumerate(fields, 1)])]
+    remaining = [item for item in fields if item is not username_field]
+    show("Choose the password field:")
+    password_field = remaining[_choose(ask, show, [
+        item.get("name") or f"Unnamed field {index}" for index, item in
+        enumerate(remaining, 1)])]
+    login_buttons = [item for item in buttons if "login" in item.get("name", "").lower()]
+    if len(login_buttons) == 1:
+        submit = login_buttons[0]
+    else:
+        show("Choose the login button:")
+        submit = buttons[_choose(ask, show, [item.get("name") or "Unnamed button"
+                                             for item in buttons])]
+    username = ask("Username: ").strip()
+    password = secret_ask("Password (hidden): ")
+    if not username or not password:
+        raise ValueError("Username and password are required")
+    await call("browser", {"action": "interact", "interaction": "fill",
+                           "target": {"ref": username_field["ref"]}, "value": username})
+    await call("browser", {"action": "interact", "interaction": "fill",
+                           "target": {"ref": password_field["ref"]}, "value": password})
+    await call("browser", {"action": "interact", "interaction": "click",
+                           "target": {"ref": submit["ref"]}})
+    await call("browser", {"action": "inspect"})
+    show("Login submitted. Review the resulting page for the intended account; "
+         "submission alone does not verify authentication.")
 
 
 async def run_wizard(session, tool_map, policy, adapter, timeout, call,
@@ -63,10 +117,18 @@ async def run_wizard(session, tool_map, policy, adapter, timeout, call,
             await call("browser", {"action": "navigate", "url": url})
         show("Sign in there if needed, then return control to the agent. "
              "Burp checks the URL against project scope.")
+        next_steps = []
+        if browser_login_supported(tool_map):
+            next_steps.append("Sign in using the visible form")
         if "browser_dom_invader_read" in tool_map and policy.rules.get(
                 "browser_dom_invader_read") == "read":
-            show("DOM Invader can now be initialized for this agent tab.")
-            if _choose(ask, show, ["Initialize DOM Invader", "Continue to chat"]) == 0:
+            next_steps.append("Initialize DOM Invader")
+        next_steps.append("Continue to chat")
+        choice = (next_steps[_choose(ask, show, next_steps)]
+                  if len(next_steps) > 1 else next_steps[0])
+        if choice == "Sign in using the visible form":
+            await run_browser_login(call, ask=ask, show=show)
+        elif choice == "Initialize DOM Invader":
                 await call("browser_dom_invader_read", {"command": "tasks.list"})
                 show("Navigate or reload the agent tab before reading DOM Invader findings.")
         return WizardResult()
