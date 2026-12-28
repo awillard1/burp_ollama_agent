@@ -169,6 +169,13 @@ agent will show that refusal and will not close an existing browser or discard
 its login state automatically. Only use `browser` action `close` when you
 intend to discard that agent session and start a fresh one.
 
+The wizard's URL becomes the selected application origin for model-driven
+browser calls. Run `/browser-state` to see that origin and the last accepted
+page. Relative model paths resolve against that page. If the model proposes a
+different origin or Burp rejects a path, the agent keeps Burp scope unchanged
+and inspects the selected tab so the task can continue. Direct operator
+`/call browser ...` navigation can select a different in-scope origin.
+
 ## Connection refused on Windows
 
 
