@@ -201,12 +201,14 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         policy.allowed_origins.add(normalized_origin("http://localhost:81"))
         policy.browser_current_url = "http://localhost:81/"
         policy.browser_target_origin = normalized_origin("http://localhost:81")
+        policy.browser_auth_status = "login_form_remains"
         session = BrowserSession()
         with tempfile.TemporaryDirectory() as directory:
             await execute_tool(session, "browser", {"action": "navigate",
                                "url": "/login.php"}, 5, {"browser": tool}, policy,
                                None, ResultStore(), AuditJournal(directory + "/audit.jsonl"))
         self.assertEqual(session.arguments["url"], "http://localhost:81/login.php")
+        self.assertEqual(policy.browser_auth_status, "login_form_remains")
 
     async def test_browser_state_note_excludes_query_values(self):
         policy = ToolPolicy()
@@ -215,6 +217,8 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         note = browser_state_note(policy)
         self.assertIn("http://localhost:81/login.php", note)
         self.assertNotIn("secret", note)
+        policy.browser_auth_status = "login_form_remains"
+        self.assertIn("login form visible", browser_state_note(policy))
 
     async def test_model_cross_origin_navigation_inspects_selected_tab(self):
         class BrowserOllama:
