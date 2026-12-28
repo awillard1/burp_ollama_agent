@@ -3,11 +3,38 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from burp_adapter import HistoryRecord
-from setup_wizard import run_wizard
+from setup_wizard import browser_login_supported, run_browser_login, run_wizard
 from workflow import ToolPolicy
 
 
 class WizardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guided_browser_login_uses_inspected_refs(self):
+        schema = {"browser": {"parameters": {"properties": {
+            "action": {"enum": ["start", "inspect", "interact"]},
+            "interaction": {"enum": ["fill", "click"]},
+            "target": {"type": "object"}}}}}
+        self.assertTrue(browser_login_supported(schema))
+        snapshot = '{"targets":[{"role":"textbox","ref":"user-ref","name":""},' \
+                   '{"role":"textbox","ref":"pass-ref","name":""},' \
+                   '{"role":"button","ref":"button-ref","name":"Login"}]}'
+        calls = []
+
+        async def call(name, arguments):
+            calls.append((name, arguments))
+            return snapshot if arguments["action"] == "inspect" else "ok"
+
+        answers = iter(["1", "1", "test-user"])
+        shown = []
+        await run_browser_login(call, ask=lambda _: next(answers),
+                                secret_ask=lambda _: "private-password",
+                                show=shown.append)
+        self.assertEqual([item[1]["action"] for item in calls],
+                         ["inspect", "interact", "interact", "interact", "inspect"])
+        self.assertEqual(calls[1][1]["target"]["ref"], "user-ref")
+        self.assertEqual(calls[2][1]["target"]["ref"], "pass-ref")
+        self.assertEqual(calls[3][1]["target"]["ref"], "button-ref")
+        self.assertNotIn("private-password", " ".join(shown))
+
     async def test_browser_path_reuses_existing_session(self):
         policy = ToolPolicy()
         policy.rules["browser"] = "browser"
